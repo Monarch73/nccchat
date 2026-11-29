@@ -1,0 +1,7 @@
+bin/
+obj/
+chat.db
+chat.db-wal
+chat.db-shm
+.vs/
+*.user

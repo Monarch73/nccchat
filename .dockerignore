@@ -1,0 +1,15 @@
+.git
+.gitignore
+.vs
+bin
+obj
+data
+*.db
+*.db-wal
+*.db-shm
+*.pidb
+*.user
+Changelog.txt
+Dockerfile
+docker-compose.yml
+.dockerignore
