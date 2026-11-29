@@ -13,6 +13,7 @@ services:
       CHAT_PORT: "9000"
       CHAT_SSH_PORT: "2222"
       CHAT_DB_PATH: "/data/chat.db"
+      CHAT_SSH_IDLE_TIMEOUT: "${CHAT_SSH_IDLE_TIMEOUT:-1800}"
     volumes:
       # Persistent Docker-managed volume for chat.db and SSH host keys (default).
       # To persist to a host directory instead, replace with:

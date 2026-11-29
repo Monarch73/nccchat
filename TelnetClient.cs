@@ -24,20 +24,13 @@ namespace chat
 		LOCAL_ECHO = 45 // 2d
 	}
 
-	public class TelnetClient
+	public class TelnetClient : IChatClient
 	{
 		public enum ClientStates
 		{
 			SENDGREETING,
 			USERNAME,
 			TEXT
-		}
-
-		public enum UserStates
-		{
-			GUEST,
-			USER,
-			ADMIN
 		}
 
 		private enum TelnetParseState
@@ -78,7 +71,35 @@ namespace chat
 		public volatile ClientStates clientState;
 		public ChatCommands chatCommands;
 		public int slotNumber;
-		public volatile UserStates userState = UserStates.GUEST;
+		public volatile UserRole userState = UserRole.Guest;
+
+		public int SlotNumber => this.slotNumber;
+		public string Username { get => this.username; set => this.username = value; }
+		public string FormattedUser => this.FormatedUser;
+		public UserPrefs Prefs => this.userPrefs;
+		public bool IsActive => this.clientState == ClientStates.TEXT;
+
+		public ChatClientState State
+		{
+			get => this.clientState switch
+			{
+				ClientStates.SENDGREETING => ChatClientState.Connecting,
+				ClientStates.USERNAME => ChatClientState.Authenticating,
+				_ => ChatClientState.Active
+			};
+			set => this.clientState = value switch
+			{
+				ChatClientState.Connecting => ClientStates.SENDGREETING,
+				ChatClientState.Authenticating => ClientStates.USERNAME,
+				_ => ClientStates.TEXT
+			};
+		}
+
+		public UserRole Role
+		{
+			get => this.userState;
+			set => this.userState = value;
+		}
 
 		public string FormatedUser
 		{
@@ -94,7 +115,7 @@ namespace chat
 			return !string.IsNullOrEmpty(remoteIp) && string.Equals(ip, remoteIp, StringComparison.Ordinal);
 		}
 
-		public void Disconnect()
+		public void Disconnect(string reason = null)
 		{
 			Interlocked.Exchange(ref disconnected, 1);
 
@@ -176,7 +197,7 @@ namespace chat
 					if (Server.TryClaimUsername(this, candidate))
 					{
 						this.SendToUser(string.Format("Welcome, {0}! You're all set. Enjoy your conversation.\r\n", this.username));
-						Server.SendAll(string.Format("+++ ({0}) {1} +++\r\n", this.slotNumber, this.username));
+						Server.BroadcastUserJoinedChat(this);
 						return;
 					}
 
@@ -480,15 +501,15 @@ namespace chat
 
 				if (targetSlot > 0 && targetSlot != this.slotNumber)
 				{
-					TelnetClient telnetClient = Server.GetTelById(targetSlot);
-					if (telnetClient != null && telnetClient.clientState == ClientStates.TEXT)
+					IChatClient targetClient = Server.GetClientById(targetSlot);
+					if (targetClient != null && targetClient.IsActive)
 					{
 						bool failed = false;
 						lock (ioLock)
 						{
 							failed = !TryWriteBackSpaceLocked();
 							lineBuffer.Clear();
-							lineBuffer.Append(telnetClient.username + ": ");
+							lineBuffer.Append(targetClient.Username + ": ");
 							if (!failed)
 							{
 								failed = !TryWriteLineBufferLocked();
@@ -630,12 +651,12 @@ namespace chat
 				}
 			}
 
-			Server.RemoveMe(this, out TelnetClient promotedOp);
-			this.Disconnect();
+			Server.RemoveMe(this, out ChannelOpPromotion? promotedOp);
+			this.Disconnect("normal exit");
 
 			if (wasInChat)
 			{
-				Server.SendAll(string.Format("--- ({0}) {1} --- (normal exit)\r\n", this.slotNumber, this.username));
+				Server.BroadcastUserLeftChat(this, "normal exit", isNormalExit: true);
 			}
 			Server.NotifyPromotedOp(promotedOp);
 		}
@@ -779,7 +800,7 @@ namespace chat
 			}
 
 			this.SendToUser("\r\nYou're all set. Enjoy your conversation.\r\n");
-			Server.SendAll(string.Format("+++ ({0}) {1} +++\r\n", this.slotNumber, this.username));
+			Server.BroadcastUserJoinedChat(this);
 		}
 
 		private void UnexpectedLogout()
@@ -789,15 +810,15 @@ namespace chat
 				return;
 			}
 
-			this.Disconnect();
+			this.Disconnect("hangup");
 
 			bool wasInChat = this.clientState == ClientStates.TEXT;
-			if (Server.RemoveMe(this, out TelnetClient promotedOp))
+			if (Server.RemoveMe(this, out ChannelOpPromotion? promotedOp))
 			{
 				Console.WriteLine("Socket unexpectedly closed");
 				if (wasInChat)
 				{
-					Server.SendAll(string.Format("--- ({0}) {1} --- (hangup)\r\n", this.slotNumber, this.username));
+					Server.BroadcastUserLeftChat(this, "hangup", isNormalExit: false);
 				}
 				Server.NotifyPromotedOp(promotedOp);
 			}
@@ -859,6 +880,145 @@ namespace chat
 
 			string formattedDate = DateTime.Now.ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.InvariantCulture);
 			return "[" + formattedDate + "] ";
+		}
+
+		// IChatClient event callbacks (retro terminal formatting)
+
+		public void OnChannelMessage(IChatClient sender, int channelNumber, string channelName, string verb, string message, bool isAction = false)
+		{
+			if (isAction)
+			{
+				this.SendInterruptMessage(string.Format("* ({0}) {1} {2}\r\n", sender.SlotNumber, sender.Username, message));
+				return;
+			}
+
+			this.SendInterruptMessage(string.Format("({0}) {1} {2}: {3}\r\n", sender.SlotNumber, sender.Username, verb, message));
+		}
+
+		public void OnWhisperReceived(IChatClient sender, string verb, string message)
+		{
+			string formatted = string.Format("({0}) {1} {2}: {3}", sender.SlotNumber, sender.Username, verb, message);
+			this.SendInterruptWhisper(formatted, this.userPrefs.IsWhisperHighlighting());
+		}
+
+		public void OnWhisperSent(IChatClient target, string message)
+		{
+			string formatted = string.Format("Whisper to ({0}) {1}: {2}", target.SlotNumber, target.Username, message);
+			if (this.userPrefs.IsWhisperHighlighting())
+			{
+				this.SendLineToUserHighlight(formatted);
+			}
+			else
+			{
+				this.SendLineToUser(this.getTimestampString() + formatted);
+			}
+		}
+
+		public void OnUserJoinedChat(IChatClient joinedUser)
+		{
+			this.SendInterruptMessage(string.Format("+++ ({0}) {1} +++\r\n", joinedUser.SlotNumber, joinedUser.Username));
+		}
+
+		public void OnUserLeftChat(IChatClient leftUser, string reason, bool isNormalExit)
+		{
+			string label = isNormalExit
+				? "normal exit"
+				: (string.IsNullOrEmpty(reason) ? "hangup" : reason);
+			this.SendInterruptMessage(string.Format("--- ({0}) {1} --- ({2})\r\n", leftUser.SlotNumber, leftUser.Username, label));
+		}
+
+		public void OnUserDroppedByAdmin(IChatClient droppedUser, IChatClient admin)
+		{
+			string message = string.Format("--- {0} --- (dropped by {1})\r\n", droppedUser.FormattedUser, admin.FormattedUser);
+			if (ReferenceEquals(droppedUser, this))
+			{
+				this.SendToUser(message);
+			}
+			else
+			{
+				this.SendInterruptMessage(message);
+			}
+		}
+
+		public void OnChannelCreated(IChatClient creator, int oldChannelNumber, string oldChannelName, int newChannelNumber, string newChannelName)
+		{
+			this.SendInterruptMessage(string.Format("User {0} creates channel `({1}) {2}`\r\n", creator.FormattedUser, newChannelNumber, newChannelName));
+		}
+
+		public void OnUserSwitchedChannel(IChatClient user, int oldChannelNumber, string oldChannelName, int newChannelNumber, string newChannelName)
+		{
+			this.SendInterruptMessage(string.Format(">>>> User '{0}' moved to channel '({1}) {2}' >>>>\r\n",
+				user.Username.ToUpperInvariant(), newChannelNumber, newChannelName));
+		}
+
+		public void OnUserDroppedFromChannel(IChatClient operatorUser, IChatClient droppedUser, int oldChannelNumber, string oldChannelName)
+		{
+			this.SendInterruptMessage(string.Format("--- User ({0}) {1} dropped down to channel LOBBY ---\r\n",
+				droppedUser.SlotNumber, droppedUser.Username.ToUpperInvariant()));
+			if (ReferenceEquals(droppedUser, this))
+			{
+				this.SendInterruptMessage("--- You were kindly asked to return to LOBBY ---\r\n");
+			}
+		}
+
+		public void OnChannelOpChanged(IChatClient previousOp, IChatClient newOp, int channelNumber, string channelName, string channelPassword, bool previousOpLeft)
+		{
+			if (!ReferenceEquals(newOp, this))
+			{
+				return;
+			}
+
+			if (previousOpLeft)
+			{
+				this.SendInterruptMessage("--- Previous channel operator left. You are the channel operator now! ---\r\n");
+				return;
+			}
+
+			StringBuilder targetMsg = new StringBuilder();
+			targetMsg.Append("--- You are the channel operator now! ---\r\n");
+			if (!string.IsNullOrEmpty(channelPassword))
+			{
+				targetMsg.AppendFormat("Channel is protected with password '{0}'\r\n", channelPassword);
+			}
+			this.SendInterruptMessage(targetMsg.ToString());
+		}
+
+		public void OnChannelPasswordChanged(IChatClient operatorUser, int channelNumber, string channelName, bool isProtected)
+		{
+			// Terminal clients do not broadcast channel password changes to other members
+		}
+
+		public void OnChannelInvite(IChatClient inviter, int channelNumber, string channelName, string channelPassword)
+		{
+			StringBuilder inviteMsg = new StringBuilder();
+			inviteMsg.AppendFormat(
+				"User ({0}) {1} invites you to channel `({2}) {3}`\r\n",
+				inviter.SlotNumber,
+				inviter.Username.ToUpperInvariant(),
+				channelNumber,
+				channelName);
+
+			if (!string.IsNullOrEmpty(channelPassword))
+			{
+				inviteMsg.AppendFormat("Channel is protected with password '{0}'\r\n", channelPassword);
+			}
+
+			this.SendInterruptMessage(inviteMsg.ToString());
+		}
+
+		public void OnUserPromotedToAdmin(IChatClient promotedUser)
+		{
+			this.SendInterruptMessage(string.Format("({0}) {1} >>> ADMIN\r\n", promotedUser.SlotNumber, promotedUser.Username));
+		}
+
+		public void OnSystemNotice(string message)
+		{
+			if (string.IsNullOrEmpty(message))
+			{
+				return;
+			}
+
+			this.SendInterruptMessage(message.EndsWith("\n", StringComparison.Ordinal) ? message : message + "\r\n");
 		}
 	}
 }

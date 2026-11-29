@@ -156,7 +156,7 @@ namespace chat
 
 		private void DropUser()
 		{
-			if (item.client.userState != TelnetClient.UserStates.ADMIN)
+			if (item.client.Role != UserRole.Admin)
 			{
 				item.client.SendLineToUser("ERROR: Admin permissions required.");
 				return;
@@ -168,24 +168,23 @@ namespace chat
 				return;
 			}
 
-			TelnetClient tcl = Server.GetTelById(number);
-			if (tcl == null)
+			IChatClient target = Server.GetClientById(number);
+			if (target == null)
 			{
 				item.client.SendLineToUser("ERROR: no such user.");
 				return;
 			}
 
-			string message = string.Format("--- {0} --- (dropped by {1})\r\n", tcl.FormatedUser, item.client.FormatedUser);
-			tcl.SendToUser(message);
-			Server.RemoveMe(tcl, out TelnetClient promotedOp);
-			tcl.Disconnect();
-			Server.SendAll(message);
+			target.OnUserDroppedByAdmin(target, item.client);
+			Server.RemoveMe(target, out ChannelOpPromotion? promotedOp);
+			target.Disconnect("dropped by " + item.client.FormattedUser);
+			Server.BroadcastUserDroppedByAdmin(target, item.client);
 			Server.NotifyPromotedOp(promotedOp);
 		}
 
 		private void GrantAdmin()
 		{
-			if (item.client.userState != TelnetClient.UserStates.ADMIN)
+			if (item.client.Role != UserRole.Admin)
 			{
 				item.client.SendLineToUser("ERROR: Admin permissions required.");
 				return;
@@ -213,17 +212,17 @@ namespace chat
 
 			item.client.SendLineToUser(string.Format("Admin permission granted to user {0} ({1})", dbuser.id, dbuser.username));
 
-			TelnetClient onlineUser = Server.UpgradeOnlineUserToAdmin(dbuser.username);
+			IChatClient onlineUser = Server.UpgradeOnlineUserToAdmin(dbuser.username);
 			if (onlineUser != null)
 			{
-				Server.SendAll(string.Format("({0}) {1} >>> {2}\r\n", onlineUser.slotNumber, onlineUser.username, onlineUser.userState));
+				Server.BroadcastUserPromotedToAdmin(onlineUser);
 			}
 		}
 
 		// login user
 		private void Login()
 		{
-			if (item.client.userState != TelnetClient.UserStates.GUEST)
+			if (item.client.Role != UserRole.Guest)
 			{
 				item.client.SendLineToUser("ERROR: Already logged in");
 				return;
@@ -249,23 +248,23 @@ namespace chat
 				return;
 			}
 
-			item.client.userState = (dbuser.admin || dbuser.id == 1)
-				? TelnetClient.UserStates.ADMIN
-				: TelnetClient.UserStates.USER;
+			item.client.Role = (dbuser.admin || dbuser.id == 1)
+				? UserRole.Admin
+				: UserRole.User;
 
-			if (item.client.userState == TelnetClient.UserStates.ADMIN)
+			if (item.client.Role == UserRole.Admin)
 			{
-				Server.SendAll(string.Format("({0}) {1} >>> {2}\r\n", item.client.slotNumber, item.client.username, item.client.userState));
+				Server.BroadcastUserPromotedToAdmin(item.client);
 			}
 			else
 			{
-				item.client.SendLineToUser("Logged in as " + item.client.userState);
+				item.client.SendLineToUser("Logged in as " + item.client.Role.ToString().ToUpperInvariant());
 			}
 		}
 
 		private void Register()
 		{
-			if (item.client.userState != TelnetClient.UserStates.GUEST)
+			if (item.client.Role != UserRole.Guest)
 			{
 				item.client.SendLineToUser("ERROR: You are already logged in.");
 				return;
@@ -298,13 +297,13 @@ namespace chat
 				if (dbuser.id == 1)
 				{
 					UserDB.GetInstance().SetAdmin(dbuser.id);
-					item.client.userState = TelnetClient.UserStates.ADMIN;
+					item.client.Role = UserRole.Admin;
 					item.client.SendLineToUser("User created. Granting admin permissions (first registered user).");
-					Server.SendAll(string.Format("({0}) {1} >>> {2}\r\n", item.client.slotNumber, item.client.username, item.client.userState));
+					Server.BroadcastUserPromotedToAdmin(item.client);
 				}
 				else
 				{
-					item.client.userState = TelnetClient.UserStates.USER;
+					item.client.Role = UserRole.User;
 					item.client.SendLineToUser("User created. Granting user permissions.");
 				}
 			}
@@ -340,7 +339,7 @@ namespace chat
 			item.client.SendLineToUser(".un             unprotects channel. All users can enter now without password");
 			item.client.SendLineToUser(".cm [userid]    give channel OP rights to another user");
 
-			if (item.client.userState == TelnetClient.UserStates.ADMIN)
+			if (item.client.Role == UserRole.Admin)
 			{
 				item.client.SendLineToUser(" ");
 				item.client.SendLineToUser("Admin functions:");
@@ -363,7 +362,7 @@ namespace chat
 
 		private void CreateChannel()
 		{
-			if (item.client.userState == TelnetClient.UserStates.GUEST)
+			if (item.client.Role == UserRole.Guest)
 			{
 				item.client.SendLineToUser("Please login or register first.");
 				return;
@@ -388,9 +387,11 @@ namespace chat
 				item.client,
 				channelName,
 				out int channelNumber,
+				out int oldChannelNumber,
+				out string oldChannelName,
 				out bool noFreeSlot,
 				out bool nameExists,
-				out TelnetClient promotedOldOp))
+				out ChannelOpPromotion? promotedOldOp))
 			{
 				if (noFreeSlot)
 				{
@@ -408,14 +409,14 @@ namespace chat
 				item.client.SendLineToUser(string.Format("Channel name set to '{0}'{1}.", channelName, maxLengthReached));
 			}
 
-			Server.SendAll(string.Format("User {0} creates channel `({1}) {2}`\r\n", item.client.FormatedUser, channelNumber, channelName));
+			Server.BroadcastChannelCreated(item.client, oldChannelNumber, oldChannelName, channelNumber, channelName);
 			Server.NotifyPromotedOp(promotedOldOp);
 		}
 
 		// jumps into channel
 		private void SwitchToChannel()
 		{
-			if (item.client.userState == TelnetClient.UserStates.GUEST)
+			if (item.client.Role == UserRole.Guest)
 			{
 				item.client.SendLineToUser("Please login or register first.");
 				return;
@@ -442,51 +443,56 @@ namespace chat
 				channelNumber,
 				channelPassword,
 				out string targetChannelName,
+				out int oldChannelNumber,
+				out string oldChannelName,
 				out string errorMessage,
-				out TelnetClient promotedOldOp))
+				out ChannelOpPromotion? promotedOldOp))
 			{
 				item.client.SendToUser(errorMessage);
 				return;
 			}
 
-			Server.SendAll(string.Format(">>>> User '{0}' moved to channel '({1}) {2}' >>>>\r\n",
-				item.client.username.ToUpperInvariant(),
-				channelNumber,
-				targetChannelName));
+			Server.BroadcastUserSwitchedChannel(item.client, oldChannelNumber, oldChannelName, channelNumber, targetChannelName);
 			Server.NotifyPromotedOp(promotedOldOp);
 		}
 
 		// set channel password
 		private void SetChannelPassword()
 		{
+			string channelPassword = commandArg.Trim();
 			if (!item.client.userPrefs.IsChannelOP())
 			{
 				item.client.SendToUser("--- You do not own this channel ---\r\n");
 				return;
 			}
 
-			string channelPassword = commandArg.Trim();
 			if (channelPassword.Length == 0)
 			{
 				item.client.SendToUser("Cannot set empty password to channel. Please try '.p [yourpassword]'.\r\n");
 				return;
 			}
 
-			item.client.userPrefs.SetChannelPassword(channelPassword);
+			if (!Server.TrySetChannelPassword(item.client, channelPassword, out int channelNumber, out string channelName, out string errorMessage))
+			{
+				item.client.SendToUser(errorMessage);
+				return;
+			}
+
 			item.client.SendToUser(string.Format("--- Password set to '{0}' ---\r\n", channelPassword));
+			Server.BroadcastChannelPasswordChanged(item.client, channelNumber, channelName, isProtected: true);
 		}
 
 		// remove channel password
 		private void RemoveChannelPassword()
 		{
-			if (!item.client.userPrefs.IsChannelOP())
+			if (!Server.TrySetChannelPassword(item.client, "", out int channelNumber, out string channelName, out string errorMessage))
 			{
-				item.client.SendToUser("--- You do not own this channel ---\r\n");
+				item.client.SendToUser(errorMessage);
 				return;
 			}
 
-			item.client.userPrefs.SetChannelPassword("");
 			item.client.SendToUser("--- Channel protection removed. Password is no longer required ---\r\n");
+			Server.BroadcastChannelPasswordChanged(item.client, channelNumber, channelName, isProtected: false);
 		}
 
 		// invite user
@@ -510,35 +516,25 @@ namespace chat
 				return;
 			}
 
-			TelnetClient target = Server.GetTelById(slotNumber);
-			if (target == null || target.clientState != TelnetClient.ClientStates.TEXT)
+			IChatClient target = Server.GetClientById(slotNumber);
+			if (target == null || !target.IsActive)
 			{
 				item.client.SendToUser("--- Sorry, user cannot be found ---\r\n");
 				return;
 			}
 
-			if (target.userPrefs.GetChannelNumber() == item.client.userPrefs.GetChannelNumber())
+			if (target.Prefs.GetChannelNumber() == item.client.userPrefs.GetChannelNumber())
 			{
 				item.client.SendToUser(string.Format("--- User ({0}) {1} is already on your channel! ---\r\n",
-					slotNumber, target.username.ToUpperInvariant()));
+					slotNumber, target.Username.ToUpperInvariant()));
 				return;
 			}
 
-			StringBuilder inviteMsg = new StringBuilder();
-			inviteMsg.AppendFormat(
-				"User ({0}) {1} invites you to channel `({2}) {3}`\r\n",
-				item.client.slotNumber,
-				item.client.username.ToUpperInvariant(),
+			target.OnChannelInvite(
+				item.client,
 				item.client.userPrefs.GetChannelNumber(),
-				item.client.userPrefs.GetChannelName());
-
-			string channelPassword = item.client.userPrefs.GetChannelPassword();
-			if (!string.IsNullOrEmpty(channelPassword))
-			{
-				inviteMsg.AppendFormat("Channel is protected with password '{0}'\r\n", channelPassword);
-			}
-
-			target.SendInterruptMessage(inviteMsg.ToString());
+				item.client.userPrefs.GetChannelName(),
+				item.client.userPrefs.GetChannelPassword());
 			item.client.SendToUser("--- User invited ---\r\n");
 		}
 
@@ -560,17 +556,17 @@ namespace chat
 			if (!Server.TryDropUserFromChannel(
 				item.client,
 				slotNumber,
-				out TelnetClient target,
+				out IChatClient target,
+				out int oldChannelNumber,
+				out string oldChannelName,
 				out string errorMessage,
-				out TelnetClient promotedOp))
+				out ChannelOpPromotion? promotedOp))
 			{
 				item.client.SendToUser(errorMessage);
 				return;
 			}
 
-			Server.SendAll(string.Format("--- User ({0}) {1} dropped down to channel LOBBY ---\r\n",
-				target.slotNumber, target.username.ToUpperInvariant()));
-			target.SendInterruptMessage("--- You were kindly asked to return to LOBBY ---\r\n");
+			Server.BroadcastUserDroppedFromChannel(item.client, target, oldChannelNumber, oldChannelName);
 			Server.NotifyPromotedOp(promotedOp);
 		}
 
@@ -592,7 +588,9 @@ namespace chat
 			if (!Server.TryChangeChannelOp(
 				item.client,
 				slotNumber,
-				out TelnetClient target,
+				out IChatClient target,
+				out int channelNumber,
+				out string channelName,
 				out string channelPassword,
 				out string errorMessage))
 			{
@@ -600,43 +598,36 @@ namespace chat
 				return;
 			}
 
-			StringBuilder targetMsg = new StringBuilder();
-			targetMsg.Append("--- You are the channel operator now! ---\r\n");
-			if (!string.IsNullOrEmpty(channelPassword))
-			{
-				targetMsg.AppendFormat("Channel is protected with password '{0}'\r\n", channelPassword);
-			}
-
-			target.SendInterruptMessage(targetMsg.ToString());
+			Server.BroadcastChannelOpChanged(item.client, target, channelNumber, channelName, channelPassword, previousOpLeft: false);
 			item.client.SendToUser(string.Format("--- Channel operator status moved to User ({0}) {1} ---\r\n",
-				target.slotNumber, target.username));
+				target.SlotNumber, target.Username));
 		}
 
 		// show users in chat
 		private void SendUserListInChat()
 		{
-			List<TelnetClient> clients = Server.GetClientSnapshot();
-			clients.Sort((a, b) => a.slotNumber.CompareTo(b.slotNumber));
+			List<IChatClient> clients = Server.GetClientSnapshot();
+			clients.Sort((a, b) => a.SlotNumber.CompareTo(b.SlotNumber));
 
 			StringBuilder sb = new StringBuilder();
 			sb.Append("\r\n");
 			sb.Append(" No Name                 | CNo Channelname      | Nickname             | Flags\r\n");
 			sb.Append("-------------------------+----------------------+----------------------+-------\r\n");
 
-			foreach (TelnetClient telnet in clients)
+			foreach (IChatClient client in clients)
 			{
-				if (telnet.clientState == TelnetClient.ClientStates.TEXT)
+				if (client.IsActive)
 				{
-					sb.Append(this.GetFormattedSlotNumber(telnet.slotNumber));
-					sb.Append(this.GetFormattedUserName(telnet.username));
+					sb.Append(this.GetFormattedSlotNumber(client.SlotNumber));
+					sb.Append(this.GetFormattedUserName(client.Username));
 					sb.Append("| ");
-					sb.Append(this.GetFormattedUserlistElement(telnet.userPrefs.GetChannelNumber().ToString(), 3));
-					sb.Append(this.GetFormattedUserlistElement(telnet.userPrefs.GetChannelName(), 16));
+					sb.Append(this.GetFormattedUserlistElement(client.Prefs.GetChannelNumber().ToString(), 3));
+					sb.Append(this.GetFormattedUserlistElement(client.Prefs.GetChannelName(), 16));
 					sb.Append("| ");
-					sb.Append(this.GetFormattedUserAlias(telnet.userPrefs.GetAlias()));
+					sb.Append(this.GetFormattedUserAlias(client.Prefs.GetAlias()));
 					sb.Append("| ");
-					sb.Append(telnet.userState.ToString().Substring(0, 1));
-					sb.AppendFormat("{0}\r\n", telnet.userPrefs.GetUserFlags());
+					sb.Append(client.Role.ToString().ToUpperInvariant().Substring(0, 1));
+					sb.AppendFormat("{0}\r\n", client.Prefs.GetUserFlags());
 				}
 			}
 
@@ -650,9 +641,9 @@ namespace chat
 		private void ExitChat()
 		{
 			item.client.SendToUser("Good Bye\r\n");
-			Server.RemoveMe(item.client, out TelnetClient promotedOp);
-			item.client.Disconnect();
-			Server.SendAll(string.Format("--- ({0}) {1} --- (normal exit)\r\n", item.client.slotNumber, item.client.username));
+			Server.RemoveMe(item.client, out ChannelOpPromotion? promotedOp);
+			item.client.Disconnect("normal exit");
+			Server.BroadcastUserLeftChat(item.client, "normal exit", isNormalExit: true);
 			Server.NotifyPromotedOp(promotedOp);
 		}
 

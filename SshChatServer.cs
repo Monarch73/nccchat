@@ -14,17 +14,33 @@ namespace chat
 	{
 		private static readonly FieldInfo SessionSocketField =
 			typeof(Session).GetField("_socket", BindingFlags.Instance | BindingFlags.NonPublic);
+		private static readonly FieldInfo SessionTimeoutField =
+			typeof(Session).GetField("_timeout", BindingFlags.Instance | BindingFlags.NonPublic);
+		private static readonly FieldInfo SessionInboundSequenceField =
+			typeof(Session).GetField("_inboundPacketSequence", BindingFlags.Instance | BindingFlags.NonPublic);
+
+		// -1 microsecond (-10 ticks): FxSsh.Session.WaitForSocket passes -1 to Socket.Poll (infinite wait)
+		// instead of its hardcoded 30s timeout or int.MaxValue (~35.8m) cap, while SetSocketOptions casts -0.001ms to 0.
+		private static readonly TimeSpan InfiniteSessionPollTimeout = TimeSpan.FromTicks(-10);
+		private static readonly TimeSpan PreShellOpenTimeout = TimeSpan.FromSeconds(30);
 
 		private readonly SshServer sshServer;
 		private readonly Server chatServer;
+		private readonly SshSettings sshSettings;
 		private readonly byte[] rejectMessage;
 		private readonly byte[] serverFullMessage;
 		private readonly int port;
 
-		public SshChatServer(int port, Server chatServer, byte[] rejectMessage, byte[] serverFullMessage)
+		public SshChatServer(
+			int port,
+			Server chatServer,
+			byte[] rejectMessage,
+			byte[] serverFullMessage,
+			SshSettings sshSettings = null)
 		{
 			this.port = port;
 			this.chatServer = chatServer ?? throw new ArgumentNullException(nameof(chatServer));
+			this.sshSettings = sshSettings ?? new SshSettings();
 			this.rejectMessage = rejectMessage ?? Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
 			this.serverFullMessage = serverFullMessage ?? Encoding.ASCII.GetBytes("Server is full. Please check back later.\r\n");
 
@@ -46,7 +62,14 @@ namespace chat
 		public void Start()
 		{
 			this.sshServer.Start();
-			Console.WriteLine("SSH Chat Server started on 0.0.0.0:{0}.", this.port);
+			string idleText = this.sshSettings.IdleTimeout > TimeSpan.Zero
+				? ((int)this.sshSettings.IdleTimeout.TotalSeconds) + "s"
+				: "disabled";
+			string keepaliveText = this.sshSettings.KeepaliveInterval > TimeSpan.Zero
+				? ((int)this.sshSettings.KeepaliveInterval.TotalSeconds) + "s"
+				: "disabled";
+			Console.WriteLine("SSH Chat Server started on 0.0.0.0:{0} (idle timeout: {1}, keepalive: {2}).",
+				this.port, idleText, keepaliveText);
 		}
 
 		public void Stop()
@@ -128,12 +151,17 @@ namespace chat
 		{
 			string remoteIp = TryGetRemoteIp(session);
 			string authenticatedUsername = null;
+			Timer preShellTimer = null;
+			int sessionClosedOrShellOpened = 0;
 
-			try
+			void CancelPreShellTimer()
 			{
-				session.ConfigureKeepalive(TimeSpan.FromSeconds(60));
+				Interlocked.Exchange(ref sessionClosedOrShellOpened, 1);
+				Timer timer = Interlocked.Exchange(ref preShellTimer, null);
+				try { timer?.Dispose(); } catch { }
 			}
-			catch { }
+
+			session.Disconnected += (_, _) => CancelPreShellTimer();
 
 			session.ServiceRegistered += (_, service) =>
 			{
@@ -152,9 +180,37 @@ namespace chat
 				}
 				else if (service is ConnectionService connectionService)
 				{
+					// Runs synchronously on Session.EstablishConnection's thread after auth succeeds,
+					// before the next ReceiveMessage() poll: lift FxSsh's hardcoded 30s read timeout
+					// and enable OS-level TCP keepalives while keeping a 30s guard until a shell opens.
+					ConfigureEstablishedSessionSocket(session);
+
+					if (Volatile.Read(ref sessionClosedOrShellOpened) == 0)
+					{
+						Timer guard = new Timer(_ =>
+						{
+							if (Interlocked.Exchange(ref sessionClosedOrShellOpened, 1) == 0)
+							{
+								try { session.Disconnect(DisconnectReason.ByApplication, "No shell opened"); } catch { }
+							}
+						}, null, PreShellOpenTimeout, Timeout.InfiniteTimeSpan);
+
+						Timer previous = Interlocked.Exchange(ref preShellTimer, guard);
+						try { previous?.Dispose(); } catch { }
+
+						if (Volatile.Read(ref sessionClosedOrShellOpened) != 0)
+						{
+							CancelPreShellTimer();
+						}
+					}
+
 					connectionService.PtyReceived += (_, _) => { };
 					connectionService.CommandOpened += (_, args) =>
 					{
+						if (string.Equals(args.ShellType, "shell", StringComparison.OrdinalIgnoreCase))
+						{
+							CancelPreShellTimer();
+						}
 						HandleCommandOpened(session, remoteIp, authenticatedUsername, args);
 					};
 				}
@@ -178,7 +234,13 @@ namespace chat
 
 			try
 			{
-				SshTransport transport = new SshTransport(session, args.Channel, remoteIp);
+				SshTransport transport = new SshTransport(
+					session,
+					args.Channel,
+					remoteIp,
+					this.sshSettings.IdleTimeout,
+					this.sshSettings.KeepaliveInterval,
+					TryGetInboundPacketSequence);
 
 				if (!Server.TryRegisterClient(
 					remoteIp,
@@ -217,6 +279,63 @@ namespace chat
 				Console.WriteLine("Error initializing SSH chat session: " + ex.Message);
 				try { session.Disconnect(DisconnectReason.ByApplication, "Initialization error"); } catch { }
 			}
+		}
+
+		private static void ConfigureEstablishedSessionSocket(Session session)
+		{
+			try
+			{
+				SessionTimeoutField?.SetValue(session, InfiniteSessionPollTimeout);
+			}
+			catch
+			{
+				// Fallback: SshTransport's keepalive timer still probes under FxSsh's default 30s timeout
+			}
+
+			try
+			{
+				if (SessionSocketField?.GetValue(session) is Socket socket)
+				{
+					socket.ReceiveTimeout = 0;
+					socket.SendTimeout = 30_000;
+					socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+					TrySetTcpOption(socket, SocketOptionName.TcpKeepAliveTime, 60);
+					TrySetTcpOption(socket, SocketOptionName.TcpKeepAliveInterval, 10);
+					TrySetTcpOption(socket, SocketOptionName.TcpKeepAliveRetryCount, 3);
+				}
+			}
+			catch
+			{
+				// Best-effort socket tuning
+			}
+		}
+
+		private static void TrySetTcpOption(Socket socket, SocketOptionName optionName, int value)
+		{
+			try
+			{
+				socket.SetSocketOption(SocketOptionLevel.Tcp, optionName, value);
+			}
+			catch
+			{
+				// Not supported on all platforms/kernels
+			}
+		}
+
+		private static uint? TryGetInboundPacketSequence(Session session)
+		{
+			try
+			{
+				if (SessionInboundSequenceField?.GetValue(session) is uint seq)
+				{
+					return seq;
+				}
+			}
+			catch
+			{
+			}
+
+			return null;
 		}
 
 		private static void SendRejectAndCloseAsync(SshTransport transport, byte[] message)

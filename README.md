@@ -52,13 +52,27 @@ dotnet run
 dotnet run -- 9001 2223
 ```
 
-### Configuration (Environment Variables)
+### Configuration (`appsettings.json` & Environment Variables)
+
+SSH idle timeout and keepalive defaults live in [appsettings.json](appsettings.json) (environment variables take precedence over `appsettings.json`):
+
+```json
+{
+  "Ssh": {
+    "IdleTimeoutSeconds": 1800,
+    "KeepaliveIntervalSeconds": 15
+  }
+}
+```
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `CHAT_PORT` | `9000` | Telnet TCP listening port (overridden by 1st CLI argument) |
 | `CHAT_SSH_PORT` | `2222` | SSH TCP listening port (overridden by 2nd CLI argument; set to `0` or `off` to disable SSH) |
 | `CHAT_DB_PATH` | `chat.db` | Path to the SQLite database file (parent directories are created automatically) |
 | `CHAT_SSH_KEY_DIR` | Directory of `CHAT_DB_PATH` (or `.`) | Directory where auto-generated `ssh_host_ecdsa_key.pem` and `ssh_host_rsa_key.pem` host keys are persisted |
+| `CHAT_SSH_IDLE_TIMEOUT` | `1800` (from `appsettings.json`) | SSH inactivity timeout in seconds before disconnecting an idle client; set to `0`, `off`, or `disabled` for no idle timeout (also supports `Ssh__IdleTimeoutSeconds`) |
+| `CHAT_SSH_KEEPALIVE_INTERVAL` | `15` (from `appsettings.json`) | Interval in seconds between SSH `keepalive@openssh.com` probes (min `5`, or `0`/`off` to disable; also supports `Ssh__KeepaliveIntervalSeconds`) |
 
 ---
 

@@ -9,6 +9,7 @@ namespace chat
 	{
 		public string message;
 		public TelnetClient client;
+		public Action action;
 	}
 
 	public class ServerFullException : Exception
@@ -17,8 +18,8 @@ namespace chat
 
 	public class Server
 	{
-		private static readonly object telnetsLock = new object();
-		private static Dictionary<int, TelnetClient> telnets = new Dictionary<int, TelnetClient>();
+		private static readonly object clientsLock = new object();
+		private static Dictionary<int, IChatClient> clients = new Dictionary<int, IChatClient>();
 
 		private readonly BlockingCollection<MessageItem> messageQueue = new BlockingCollection<MessageItem>();
 		private readonly Thread workerThread;
@@ -40,11 +41,21 @@ namespace chat
 			}
 		}
 
-		public Server(Dictionary<int, TelnetClient> telnets)
+		public void EnqueueAction(Action action)
 		{
-			lock (telnetsLock)
+			if (action == null)
 			{
-				Server.telnets = telnets ?? new Dictionary<int, TelnetClient>();
+				return;
+			}
+
+			Add(new MessageItem { action = action });
+		}
+
+		public Server(Dictionary<int, IChatClient> initialClients)
+		{
+			lock (clientsLock)
+			{
+				Server.clients = initialClients ?? new Dictionary<int, IChatClient>();
 			}
 
 			this.workerThread = new Thread(this.Run)
@@ -59,15 +70,15 @@ namespace chat
 		{
 			messageQueue.CompleteAdding();
 
-			List<TelnetClient> snapshot = GetClientSnapshot();
-			foreach (TelnetClient client in snapshot)
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
 			{
-				client.Disconnect();
+				client.Disconnect("Server shutting down");
 			}
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				telnets.Clear();
+				clients.Clear();
 			}
 		}
 
@@ -88,7 +99,18 @@ namespace chat
 
 		private void ProcessItem(MessageItem item)
 		{
-			if (item == null || item.client == null || string.IsNullOrEmpty(item.message))
+			if (item == null)
+			{
+				return;
+			}
+
+			if (item.action != null)
+			{
+				item.action();
+				return;
+			}
+
+			if (item.client == null || string.IsNullOrEmpty(item.message))
 			{
 				return;
 			}
@@ -129,30 +151,16 @@ namespace chat
 						return;
 					}
 
-					if (number == item.client.slotNumber)
+					if (number == item.client.SlotNumber)
 					{
 						item.client.SendToUser("Cannot whisper in your own ear.\r\n");
 						return;
 					}
 
-					TelnetClient target = GetTelById(number);
-					if (target != null && target.clientState == TelnetClient.ClientStates.TEXT)
+					IChatClient target = GetClientById(number);
+					if (target != null && target.IsActive)
 					{
-						string messageOriginator = string.Format("Whisper to ({0}) {1}: {2}", target.slotNumber, target.username, whisperBody);
-						string messageTarget = string.Format("({0}) {1} {2}: {3}", item.client.slotNumber, item.client.username, item.client.userPrefs.GetWhisperText(), whisperBody);
-
-						// Send message to target atomically with backspace / line buffer redraw
-						target.SendInterruptWhisper(messageTarget, target.userPrefs.IsWhisperHighlighting());
-
-						// Send confirmation to originator
-						if (item.client.userPrefs.IsWhisperHighlighting())
-						{
-							item.client.SendLineToUserHighlight(messageOriginator);
-						}
-						else
-						{
-							item.client.SendLineToUser(item.client.getTimestampString() + messageOriginator);
-						}
+						SendWhisper(item.client, target, item.client.Prefs.GetWhisperText(), whisperBody);
 					}
 					else
 					{
@@ -163,67 +171,75 @@ namespace chat
 				}
 			}
 
-			sendToChannel(
-				string.Format("({0}) {1} {2}: {3}\r\n",
-					item.client.slotNumber,
-					item.client.username,
-					item.client.userPrefs.GetSayText(),
-					item.message),
-				item.client.userPrefs.GetChannelNumber());
+			int channelNumber;
+			string channelName;
+			lock (clientsLock)
+			{
+				channelNumber = item.client.Prefs.GetChannelNumber();
+				channelName = item.client.Prefs.GetChannelName();
+			}
+
+			BroadcastChannelMessage(
+				item.client,
+				channelNumber,
+				channelName,
+				item.client.Prefs.GetSayText(),
+				item.message,
+				isAction: false);
 		}
 
-		public static bool TryRegisterClient(
+		public static bool TryRegisterClient<TClient>(
 			string ip,
-			Func<int, TelnetClient> clientFactory,
-			out TelnetClient createdClient,
+			Func<int, TClient> clientFactory,
+			out TClient createdClient,
 			out bool ipAlreadyConnected,
-			out int connectedCount)
+			out int connectedCount) where TClient : class, IChatClient
 		{
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				foreach (TelnetClient existing in telnets.Values)
+				foreach (IChatClient existing in clients.Values)
 				{
 					if (existing != null && existing.HasIp(ip))
 					{
 						createdClient = null;
 						ipAlreadyConnected = true;
-						connectedCount = telnets.Count;
+						connectedCount = clients.Count;
 						return false;
 					}
 				}
 
 				int slotNumber = FindFreeSlotLocked();
 				createdClient = clientFactory(slotNumber);
-				telnets.Add(slotNumber, createdClient);
+				clients.Add(slotNumber, createdClient);
 				ipAlreadyConnected = false;
-				connectedCount = telnets.Count;
+				connectedCount = clients.Count;
 				return true;
 			}
 		}
 
 		// Removes user and promotes a replacement channel operator if needed
-		public static bool RemoveMe(TelnetClient telnetclientToRemove)
+		public static bool RemoveMe(IChatClient clientToRemove)
 		{
-			bool removed = RemoveMe(telnetclientToRemove, out TelnetClient promotedOp);
+			bool removed = RemoveMe(clientToRemove, out ChannelOpPromotion? promotedOp);
 			NotifyPromotedOp(promotedOp);
 			return removed;
 		}
 
-		public static bool RemoveMe(TelnetClient telnetclientToRemove, out TelnetClient promotedChannelOp)
+		public static bool RemoveMe(IChatClient clientToRemove, out ChannelOpPromotion? promotedChannelOp)
 		{
 			promotedChannelOp = null;
-			if (telnetclientToRemove == null || telnetclientToRemove.slotNumber == 0)
+			if (clientToRemove == null || clientToRemove.SlotNumber == 0)
 			{
 				return false;
 			}
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				if (telnets.TryGetValue(telnetclientToRemove.slotNumber, out TelnetClient existing) &&
-				    ReferenceEquals(existing, telnetclientToRemove))
+				if (clients.TryGetValue(clientToRemove.SlotNumber, out IChatClient existing) &&
+				    ReferenceEquals(existing, clientToRemove))
 				{
-					telnets.Remove(telnetclientToRemove.slotNumber);
-					promotedChannelOp = TransferChannelOpLocked(telnetclientToRemove);
+					clients.Remove(clientToRemove.SlotNumber);
+					promotedChannelOp = TransferChannelOpLocked(clientToRemove);
 					return true;
 				}
 
@@ -231,53 +247,167 @@ namespace chat
 			}
 		}
 
-		public static void NotifyPromotedOp(TelnetClient promotedOp)
+		public static bool IsReservedUsername(string candidate)
 		{
-			if (promotedOp != null)
+			return string.Equals(candidate, "NickServ", StringComparison.OrdinalIgnoreCase) ||
+			       string.Equals(candidate, "ChatServ", StringComparison.OrdinalIgnoreCase);
+		}
+
+		public static List<IChatClient> GetClientSnapshot()
+		{
+			lock (clientsLock)
 			{
-				promotedOp.SendInterruptMessage("--- Previous channel operator left. You are the channel operator now! ---\r\n");
+				return new List<IChatClient>(clients.Values);
 			}
 		}
 
-		public static List<TelnetClient> GetClientSnapshot()
+		public static List<IChatClient> GetChannelMembersSnapshot(int channelNumber)
 		{
-			lock (telnetsLock)
+			List<IChatClient> members = new List<IChatClient>();
+			lock (clientsLock)
 			{
-				return new List<TelnetClient>(telnets.Values);
-			}
-		}
-
-		public static bool TryClaimUsername(TelnetClient client, string candidate)
-		{
-			lock (telnetsLock)
-			{
-				foreach (TelnetClient existing in telnets.Values)
+				foreach (IChatClient client in clients.Values)
 				{
-					if (existing.clientState == TelnetClient.ClientStates.TEXT &&
-					    string.Equals(existing.username, candidate, StringComparison.OrdinalIgnoreCase))
+					if (client.IsActive && client.Prefs.GetChannelNumber() == channelNumber)
+					{
+						members.Add(client);
+					}
+				}
+			}
+
+			members.Sort((a, b) => a.SlotNumber.CompareTo(b.SlotNumber));
+			return members;
+		}
+
+		public static List<ChannelInfo> GetActiveChannelsSnapshot()
+		{
+			Dictionary<int, (string Name, int Count, bool HasPassword)> channels =
+				new Dictionary<int, (string, int, bool)>
+				{
+					[0] = ("Lobby", 0, false)
+				};
+
+			lock (clientsLock)
+			{
+				foreach (IChatClient client in clients.Values)
+				{
+					if (!client.IsActive)
+					{
+						continue;
+					}
+
+					int chNo = client.Prefs.GetChannelNumber();
+					string chName = chNo == 0 ? "Lobby" : client.Prefs.GetChannelName();
+					bool hasPw = client.Prefs.IsChannelOP() && !string.IsNullOrEmpty(client.Prefs.GetChannelPassword());
+
+					if (channels.TryGetValue(chNo, out var existing))
+					{
+						channels[chNo] = (
+							string.IsNullOrEmpty(existing.Name) ? chName : existing.Name,
+							existing.Count + 1,
+							existing.HasPassword || hasPw);
+					}
+					else
+					{
+						channels[chNo] = (chName, 1, hasPw);
+					}
+				}
+			}
+
+			List<ChannelInfo> result = new List<ChannelInfo>(channels.Count);
+			foreach (KeyValuePair<int, (string Name, int Count, bool HasPassword)> kv in channels)
+			{
+				result.Add(new ChannelInfo(kv.Key, kv.Value.Name, kv.Value.Count, kv.Value.HasPassword));
+			}
+
+			result.Sort((a, b) => a.Number.CompareTo(b.Number));
+			return result;
+		}
+
+		public static bool TryFindChannelByName(string channelName, out int channelNumber, out string canonicalName)
+		{
+			channelNumber = 0;
+			canonicalName = "Lobby";
+
+			if (string.IsNullOrWhiteSpace(channelName))
+			{
+				return false;
+			}
+
+			string trimmed = channelName.Trim();
+			if (string.Equals(trimmed, "Lobby", StringComparison.OrdinalIgnoreCase))
+			{
+				channelNumber = 0;
+				canonicalName = "Lobby";
+				return true;
+			}
+
+			string normalizedTarget = NormalizeChannelNameForLookup(trimmed);
+			lock (clientsLock)
+			{
+				foreach (IChatClient client in clients.Values)
+				{
+					if (!client.IsActive)
+					{
+						continue;
+					}
+
+					int chNo = client.Prefs.GetChannelNumber();
+					if (chNo == 0)
+					{
+						continue;
+					}
+
+					string existingName = client.Prefs.GetChannelName();
+					if (string.Equals(existingName, trimmed, StringComparison.OrdinalIgnoreCase) ||
+					    string.Equals(NormalizeChannelNameForLookup(existingName), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+					{
+						channelNumber = chNo;
+						canonicalName = existingName;
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		public static bool TryClaimUsername(IChatClient client, string candidate)
+		{
+			if (client == null || string.IsNullOrWhiteSpace(candidate) || IsReservedUsername(candidate))
+			{
+				return false;
+			}
+
+			lock (clientsLock)
+			{
+				foreach (IChatClient existing in clients.Values)
+				{
+					if (existing.IsActive &&
+					    string.Equals(existing.Username, candidate, StringComparison.OrdinalIgnoreCase))
 					{
 						return false;
 					}
 				}
 
-				client.username = candidate;
-				client.userPrefs.SetAlias(candidate);
-				client.clientState = TelnetClient.ClientStates.TEXT;
+				client.Username = candidate;
+				client.Prefs.SetAlias(candidate);
+				client.State = ChatClientState.Active;
 				return true;
 			}
 		}
 
-		public static TelnetClient UpgradeOnlineUserToAdmin(string username)
+		public static IChatClient UpgradeOnlineUserToAdmin(string username)
 		{
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				foreach (TelnetClient client in telnets.Values)
+				foreach (IChatClient client in clients.Values)
 				{
-					if (client.clientState == TelnetClient.ClientStates.TEXT &&
-					    client.userState == TelnetClient.UserStates.USER &&
-					    string.Equals(client.username, username, StringComparison.OrdinalIgnoreCase))
+					if (client.IsActive &&
+					    client.Role == UserRole.User &&
+					    string.Equals(client.Username, username, StringComparison.OrdinalIgnoreCase))
 					{
-						client.userState = TelnetClient.UserStates.ADMIN;
+						client.Role = UserRole.Admin;
 						return client;
 					}
 				}
@@ -286,19 +416,23 @@ namespace chat
 		}
 
 		public static bool TryCreateChannel(
-			TelnetClient creator,
+			IChatClient creator,
 			string channelName,
 			out int channelNumber,
+			out int oldChannelNumber,
+			out string oldChannelName,
 			out bool noFreeSlot,
 			out bool nameExists,
-			out TelnetClient promotedOldChannelOp)
+			out ChannelOpPromotion? promotedOldChannelOp)
 		{
 			channelNumber = 0;
+			oldChannelNumber = 0;
+			oldChannelName = "Lobby";
 			noFreeSlot = false;
 			nameExists = false;
 			promotedOldChannelOp = null;
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
 				// Lobby is always reserved as channel 0
 				if (string.Equals(channelName, "Lobby", StringComparison.OrdinalIgnoreCase))
@@ -307,9 +441,12 @@ namespace chat
 					return false;
 				}
 
-				foreach (TelnetClient client in telnets.Values)
+				string normalizedCandidate = NormalizeChannelNameForLookup(channelName);
+				foreach (IChatClient client in clients.Values)
 				{
-					if (string.Equals(client.userPrefs.GetChannelName(), channelName, StringComparison.OrdinalIgnoreCase))
+					string existingName = client.Prefs.GetChannelName();
+					if (string.Equals(existingName, channelName, StringComparison.OrdinalIgnoreCase) ||
+					    string.Equals(NormalizeChannelNameForLookup(existingName), normalizedCandidate, StringComparison.OrdinalIgnoreCase))
 					{
 						nameExists = true;
 						return false;
@@ -331,31 +468,40 @@ namespace chat
 					return false;
 				}
 
+				oldChannelNumber = creator.Prefs.GetChannelNumber();
+				oldChannelName = creator.Prefs.GetChannelName();
 				promotedOldChannelOp = TransferChannelOpLocked(creator);
 
-				creator.userPrefs.SetChannelnumber(channelNumber);
-				creator.userPrefs.SetChannelName(channelName);
-				creator.userPrefs.SetChannelOp(true);
-				creator.userPrefs.SetChannelPassword("");
+				creator.Prefs.SetChannelnumber(channelNumber);
+				creator.Prefs.SetChannelName(channelName);
+				creator.Prefs.SetChannelOp(true);
+				creator.Prefs.SetChannelPassword("");
 				return true;
 			}
 		}
 
 		public static bool TrySwitchChannel(
-			TelnetClient client,
+			IChatClient client,
 			int targetChannelNumber,
 			string suppliedPassword,
 			out string targetChannelName,
+			out int oldChannelNumber,
+			out string oldChannelName,
 			out string errorMessage,
-			out TelnetClient promotedOldChannelOp)
+			out ChannelOpPromotion? promotedOldChannelOp)
 		{
 			targetChannelName = "";
+			oldChannelNumber = 0;
+			oldChannelName = "Lobby";
 			errorMessage = null;
 			promotedOldChannelOp = null;
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				if (targetChannelNumber == client.userPrefs.GetChannelNumber())
+				oldChannelNumber = client.Prefs.GetChannelNumber();
+				oldChannelName = client.Prefs.GetChannelName();
+
+				if (targetChannelNumber == oldChannelNumber)
 				{
 					errorMessage = string.Format("--- You are already on channel '({0}) {1}'! ---\r\n",
 						targetChannelNumber, GetChannelNameLocked(targetChannelNumber));
@@ -366,10 +512,10 @@ namespace chat
 				{
 					promotedOldChannelOp = TransferChannelOpLocked(client);
 					targetChannelName = "Lobby";
-					client.userPrefs.SetChannelName(targetChannelName);
-					client.userPrefs.SetChannelOp(false);
-					client.userPrefs.SetChannelnumber(0);
-					client.userPrefs.SetChannelPassword("");
+					client.Prefs.SetChannelName(targetChannelName);
+					client.Prefs.SetChannelOp(false);
+					client.Prefs.SetChannelnumber(0);
+					client.Prefs.SetChannelPassword("");
 					return true;
 				}
 
@@ -389,154 +535,364 @@ namespace chat
 				targetChannelName = GetChannelNameLocked(targetChannelNumber);
 				promotedOldChannelOp = TransferChannelOpLocked(client);
 
-				client.userPrefs.SetChannelOp(false);
-				client.userPrefs.SetChannelPassword("");
-				client.userPrefs.SetChannelName(targetChannelName);
-				client.userPrefs.SetChannelnumber(targetChannelNumber);
+				client.Prefs.SetChannelOp(false);
+				client.Prefs.SetChannelPassword("");
+				client.Prefs.SetChannelName(targetChannelName);
+				client.Prefs.SetChannelnumber(targetChannelNumber);
 				return true;
 			}
 		}
 
 		public static bool TryDropUserFromChannel(
-			TelnetClient requester,
+			IChatClient requester,
 			int targetSlot,
-			out TelnetClient target,
+			out IChatClient target,
+			out int oldChannelNumber,
+			out string oldChannelName,
 			out string errorMessage,
-			out TelnetClient promotedChannelOp)
+			out ChannelOpPromotion? promotedChannelOp)
 		{
 			target = null;
+			oldChannelNumber = 0;
+			oldChannelName = "Lobby";
 			errorMessage = null;
 			promotedChannelOp = null;
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				if (!requester.userPrefs.IsChannelOP())
+				if (!requester.Prefs.IsChannelOP())
 				{
 					errorMessage = "--- You do not own this channel ---\r\n";
 					return false;
 				}
 
-				if (targetSlot <= 0 || !telnets.TryGetValue(targetSlot, out target) || target.clientState != TelnetClient.ClientStates.TEXT)
+				if (targetSlot <= 0 || !clients.TryGetValue(targetSlot, out target) || !target.IsActive)
 				{
 					target = null;
 					errorMessage = "--- Sorry, user cannot be found ---\r\n";
 					return false;
 				}
 
-				if (target.userPrefs.GetChannelNumber() != requester.userPrefs.GetChannelNumber())
+				if (target.Prefs.GetChannelNumber() != requester.Prefs.GetChannelNumber())
 				{
-					errorMessage = string.Format("--- User ({0}) {1} is not on your channel ---\r\n", targetSlot, target.username);
+					errorMessage = string.Format("--- User ({0}) {1} is not on your channel ---\r\n", targetSlot, target.Username);
 					target = null;
 					return false;
 				}
+
+				oldChannelNumber = target.Prefs.GetChannelNumber();
+				oldChannelName = target.Prefs.GetChannelName();
 
 				if (ReferenceEquals(target, requester))
 				{
 					promotedChannelOp = TransferChannelOpLocked(requester);
 				}
 
-				target.userPrefs.SetChannelName("Lobby");
-				target.userPrefs.SetChannelnumber(0);
-				target.userPrefs.SetChannelOp(false);
-				target.userPrefs.SetChannelPassword("");
+				target.Prefs.SetChannelName("Lobby");
+				target.Prefs.SetChannelnumber(0);
+				target.Prefs.SetChannelOp(false);
+				target.Prefs.SetChannelPassword("");
 				return true;
 			}
 		}
 
 		public static bool TryChangeChannelOp(
-			TelnetClient requester,
+			IChatClient requester,
 			int targetSlot,
-			out TelnetClient target,
+			out IChatClient target,
+			out int channelNumber,
+			out string channelName,
 			out string channelPassword,
 			out string errorMessage)
 		{
 			target = null;
+			channelNumber = 0;
+			channelName = "Lobby";
 			channelPassword = "";
 			errorMessage = null;
 
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				if (!requester.userPrefs.IsChannelOP())
+				if (!requester.Prefs.IsChannelOP())
 				{
 					errorMessage = "--- You do not own this channel ---\r\n";
 					return false;
 				}
 
-				if (targetSlot == requester.slotNumber)
+				if (targetSlot == requester.SlotNumber)
 				{
 					errorMessage = "--- You already own this channel ---\r\n";
 					return false;
 				}
 
-				if (targetSlot <= 0 || !telnets.TryGetValue(targetSlot, out target) || target.clientState != TelnetClient.ClientStates.TEXT)
+				if (targetSlot <= 0 || !clients.TryGetValue(targetSlot, out target) || !target.IsActive)
 				{
 					target = null;
 					errorMessage = "--- Sorry, user cannot be found ---\r\n";
 					return false;
 				}
 
-				if (target.userPrefs.GetChannelNumber() != requester.userPrefs.GetChannelNumber())
+				if (target.Prefs.GetChannelNumber() != requester.Prefs.GetChannelNumber())
 				{
-					errorMessage = string.Format("--- User ({0}) {1} is not on your channel ---\r\n", targetSlot, target.username);
+					errorMessage = string.Format("--- User ({0}) {1} is not on your channel ---\r\n", targetSlot, target.Username);
 					target = null;
 					return false;
 				}
 
-				channelPassword = requester.userPrefs.GetChannelPassword();
-				requester.userPrefs.SetChannelOp(false);
-				requester.userPrefs.SetChannelPassword("");
-				target.userPrefs.SetChannelOp(true);
-				target.userPrefs.SetChannelPassword(channelPassword);
+				channelNumber = requester.Prefs.GetChannelNumber();
+				channelName = requester.Prefs.GetChannelName();
+				channelPassword = requester.Prefs.GetChannelPassword();
+				requester.Prefs.SetChannelOp(false);
+				requester.Prefs.SetChannelPassword("");
+				target.Prefs.SetChannelOp(true);
+				target.Prefs.SetChannelPassword(channelPassword);
 				return true;
 			}
 		}
 
-		public static void sendToChannel(string message, int currentChannelNumber)
+		public static bool TrySetChannelPassword(
+			IChatClient requester,
+			string newPassword,
+			out int channelNumber,
+			out string channelName,
+			out string errorMessage)
 		{
-			List<TelnetClient> snapshot = GetClientSnapshot();
-			foreach (TelnetClient telnet in snapshot)
+			channelNumber = 0;
+			channelName = "Lobby";
+			errorMessage = null;
+
+			lock (clientsLock)
 			{
-				if (telnet.clientState == TelnetClient.ClientStates.TEXT &&
-				    telnet.userPrefs.GetChannelNumber() == currentChannelNumber)
+				if (!requester.Prefs.IsChannelOP())
 				{
-					telnet.SendInterruptMessage(message);
+					errorMessage = "--- You do not own this channel ---\r\n";
+					return false;
+				}
+
+				channelNumber = requester.Prefs.GetChannelNumber();
+				channelName = requester.Prefs.GetChannelName();
+				requester.Prefs.SetChannelPassword(newPassword ?? "");
+				return true;
+			}
+		}
+
+		// Structured event dispatchers (never called under clientsLock)
+
+		public static void BroadcastChannelMessage(
+			IChatClient sender,
+			int channelNumber,
+			string channelName,
+			string verb,
+			string message,
+			bool isAction = false)
+		{
+			List<IChatClient> members = GetChannelMembersSnapshot(channelNumber);
+			foreach (IChatClient client in members)
+			{
+				client.OnChannelMessage(sender, channelNumber, channelName, verb, message, isAction);
+			}
+		}
+
+		public static void SendWhisper(IChatClient sender, IChatClient target, string verb, string message)
+		{
+			if (sender == null || target == null)
+			{
+				return;
+			}
+
+			target.OnWhisperReceived(sender, verb, message);
+			sender.OnWhisperSent(target, message);
+		}
+
+		public static void BroadcastUserJoinedChat(IChatClient joinedUser)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserJoinedChat(joinedUser);
 				}
 			}
 		}
 
-		// writes to all / broadcast
-		public static void SendAll(string message)
+		public static void BroadcastUserLeftChat(IChatClient leftUser, string reason, bool isNormalExit)
 		{
-			List<TelnetClient> snapshot = GetClientSnapshot();
-			foreach (TelnetClient telnet in snapshot)
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
 			{
-				if (telnet.clientState == TelnetClient.ClientStates.TEXT)
+				if (client.IsActive)
 				{
-					telnet.SendInterruptMessage(message);
+					client.OnUserLeftChat(leftUser, reason, isNormalExit);
+				}
+			}
+		}
+
+		public static void BroadcastUserDroppedByAdmin(IChatClient droppedUser, IChatClient admin)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserDroppedByAdmin(droppedUser, admin);
+				}
+			}
+		}
+
+		public static void BroadcastChannelCreated(
+			IChatClient creator,
+			int oldChannelNumber,
+			string oldChannelName,
+			int newChannelNumber,
+			string newChannelName)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnChannelCreated(creator, oldChannelNumber, oldChannelName, newChannelNumber, newChannelName);
+				}
+			}
+		}
+
+		public static void BroadcastUserSwitchedChannel(
+			IChatClient user,
+			int oldChannelNumber,
+			string oldChannelName,
+			int newChannelNumber,
+			string newChannelName)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserSwitchedChannel(user, oldChannelNumber, oldChannelName, newChannelNumber, newChannelName);
+				}
+			}
+		}
+
+		public static void BroadcastUserDroppedFromChannel(
+			IChatClient operatorUser,
+			IChatClient droppedUser,
+			int oldChannelNumber,
+			string oldChannelName)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserDroppedFromChannel(operatorUser, droppedUser, oldChannelNumber, oldChannelName);
+				}
+			}
+		}
+
+		public static void BroadcastChannelOpChanged(
+			IChatClient previousOp,
+			IChatClient newOp,
+			int channelNumber,
+			string channelName,
+			string channelPassword,
+			bool previousOpLeft)
+		{
+			if (newOp == null)
+			{
+				return;
+			}
+
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnChannelOpChanged(previousOp, newOp, channelNumber, channelName, channelPassword, previousOpLeft);
+				}
+			}
+		}
+
+		public static void NotifyPromotedOp(ChannelOpPromotion? promotion)
+		{
+			if (!promotion.HasValue)
+			{
+				return;
+			}
+
+			ChannelOpPromotion p = promotion.Value;
+			BroadcastChannelOpChanged(p.PreviousOp, p.NewOp, p.ChannelNumber, p.ChannelName, p.ChannelPassword, previousOpLeft: true);
+		}
+
+		public static void BroadcastChannelPasswordChanged(
+			IChatClient operatorUser,
+			int channelNumber,
+			string channelName,
+			bool isProtected)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnChannelPasswordChanged(operatorUser, channelNumber, channelName, isProtected);
+				}
+			}
+		}
+
+		public static void BroadcastUserPromotedToAdmin(IChatClient promotedUser)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserPromotedToAdmin(promotedUser);
 				}
 			}
 		}
 
 		public static int FindFreeSlot()
 		{
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
 				return FindFreeSlotLocked();
 			}
 		}
 
-		public static TelnetClient GetTelById(int id)
+		public static IChatClient GetClientById(int id)
 		{
-			lock (telnetsLock)
+			lock (clientsLock)
 			{
-				return telnets.TryGetValue(id, out TelnetClient telnetClient) ? telnetClient : null;
+				return clients.TryGetValue(id, out IChatClient client) ? client : null;
+			}
+		}
+
+		public static IChatClient GetClientByName(string username)
+		{
+			if (string.IsNullOrWhiteSpace(username))
+			{
+				return null;
+			}
+
+			lock (clientsLock)
+			{
+				foreach (IChatClient client in clients.Values)
+				{
+					if (client.IsActive &&
+					    string.Equals(client.Username, username, StringComparison.OrdinalIgnoreCase))
+					{
+						return client;
+					}
+				}
+				return null;
 			}
 		}
 
 		private static int FindFreeSlotLocked()
 		{
 			int slotNumber = 1;
-			while (telnets.ContainsKey(slotNumber) && slotNumber < 1000)
+			while (clients.ContainsKey(slotNumber) && slotNumber < 1000)
 			{
 				slotNumber++;
 			}
@@ -547,11 +903,16 @@ namespace chat
 			return slotNumber;
 		}
 
+		private static string NormalizeChannelNameForLookup(string name)
+		{
+			return string.IsNullOrEmpty(name) ? "" : name.Trim().Replace(' ', '_');
+		}
+
 		private static bool IsChannelNumberUsedLocked(int channelNumber)
 		{
-			foreach (TelnetClient client in telnets.Values)
+			foreach (IChatClient client in clients.Values)
 			{
-				if (client.userPrefs.GetChannelNumber() == channelNumber)
+				if (client.Prefs.GetChannelNumber() == channelNumber)
 				{
 					return true;
 				}
@@ -566,11 +927,11 @@ namespace chat
 				return "Lobby";
 			}
 
-			foreach (TelnetClient client in telnets.Values)
+			foreach (IChatClient client in clients.Values)
 			{
-				if (client.userPrefs.GetChannelNumber() == channelNumber)
+				if (client.Prefs.GetChannelNumber() == channelNumber)
 				{
-					return client.userPrefs.GetChannelName();
+					return client.Prefs.GetChannelName();
 				}
 			}
 			return "";
@@ -578,44 +939,45 @@ namespace chat
 
 		private static string GetChannelPasswordLocked(int channelNumber)
 		{
-			foreach (TelnetClient client in telnets.Values)
+			foreach (IChatClient client in clients.Values)
 			{
-				if (client.userPrefs.GetChannelNumber() == channelNumber &&
-				    client.userPrefs.IsChannelOP())
+				if (client.Prefs.GetChannelNumber() == channelNumber &&
+				    client.Prefs.IsChannelOP())
 				{
-					return client.userPrefs.GetChannelPassword();
+					return client.Prefs.GetChannelPassword();
 				}
 			}
 			return "";
 		}
 
-		private static TelnetClient TransferChannelOpLocked(TelnetClient leavingOp)
+		private static ChannelOpPromotion? TransferChannelOpLocked(IChatClient leavingOp)
 		{
-			if (leavingOp == null || !leavingOp.userPrefs.IsChannelOP())
+			if (leavingOp == null || !leavingOp.Prefs.IsChannelOP())
 			{
 				return null;
 			}
 
-			int oldChannel = leavingOp.userPrefs.GetChannelNumber();
+			int oldChannel = leavingOp.Prefs.GetChannelNumber();
+			string oldChannelName = leavingOp.Prefs.GetChannelName();
 			if (oldChannel == 0)
 			{
-				leavingOp.userPrefs.SetChannelOp(false);
-				leavingOp.userPrefs.SetChannelPassword("");
+				leavingOp.Prefs.SetChannelOp(false);
+				leavingOp.Prefs.SetChannelPassword("");
 				return null;
 			}
 
-			string oldPassword = leavingOp.userPrefs.GetChannelPassword();
-			leavingOp.userPrefs.SetChannelOp(false);
-			leavingOp.userPrefs.SetChannelPassword("");
+			string oldPassword = leavingOp.Prefs.GetChannelPassword();
+			leavingOp.Prefs.SetChannelOp(false);
+			leavingOp.Prefs.SetChannelPassword("");
 
-			TelnetClient replacement = null;
-			foreach (TelnetClient candidate in telnets.Values)
+			IChatClient replacement = null;
+			foreach (IChatClient candidate in clients.Values)
 			{
 				if (!ReferenceEquals(candidate, leavingOp) &&
-				    candidate.clientState == TelnetClient.ClientStates.TEXT &&
-				    candidate.userPrefs.GetChannelNumber() == oldChannel)
+				    candidate.IsActive &&
+				    candidate.Prefs.GetChannelNumber() == oldChannel)
 				{
-					if (replacement == null || candidate.slotNumber < replacement.slotNumber)
+					if (replacement == null || candidate.SlotNumber < replacement.SlotNumber)
 					{
 						replacement = candidate;
 					}
@@ -624,11 +986,12 @@ namespace chat
 
 			if (replacement != null)
 			{
-				replacement.userPrefs.SetChannelOp(true);
-				replacement.userPrefs.SetChannelPassword(oldPassword);
+				replacement.Prefs.SetChannelOp(true);
+				replacement.Prefs.SetChannelPassword(oldPassword);
+				return new ChannelOpPromotion(leavingOp, replacement, oldChannel, oldChannelName, oldPassword);
 			}
 
-			return replacement;
+			return null;
 		}
 	}
 }

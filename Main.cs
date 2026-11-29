@@ -15,8 +15,15 @@ namespace chat
 			int port = ResolvePort(args.Length > 0 ? args[0] : null, "CHAT_PORT", defaultPort: 9000, allowZeroToDisable: false);
 			int sshPort = ResolvePort(args.Length > 1 ? args[1] : null, "CHAT_SSH_PORT", defaultPort: 2222, allowZeroToDisable: true);
 
+			SshSettings sshSettings = AppConfig.LoadSshSettings();
+
 			Console.WriteLine("Telnet port used: " + port);
 			Console.WriteLine("SSH port used: " + (sshPort > 0 ? sshPort.ToString() : "disabled"));
+			if (sshPort > 0)
+			{
+				Console.WriteLine("SSH idle timeout: " + (sshSettings.IdleTimeout > TimeSpan.Zero ? ((int)sshSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
+				Console.WriteLine("SSH keepalive interval: " + (sshSettings.KeepaliveInterval > TimeSpan.Zero ? ((int)sshSettings.KeepaliveInterval.TotalSeconds) + "s" : "disabled"));
+			}
 
 			byte[] rejectMessage = Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
 			byte[] serverFullMessage = Encoding.ASCII.GetBytes("Server is full. Please check back later.\r\n");
@@ -24,15 +31,15 @@ namespace chat
 			// Initialize database early so any startup issues surface immediately
 			UserDB db = UserDB.GetInstance();
 
-			Dictionary<int, TelnetClient> telnets = new Dictionary<int, TelnetClient>();
-			Server sv = new Server(telnets);
+			Dictionary<int, IChatClient> clients = new Dictionary<int, IChatClient>();
+			Server sv = new Server(clients);
 			TcpListener tcpServer = new TcpListener(IPAddress.Any, port);
 			tcpServer.Start();
 
 			SshChatServer sshServer = null;
 			if (sshPort > 0)
 			{
-				sshServer = new SshChatServer(sshPort, sv, rejectMessage, serverFullMessage);
+				sshServer = new SshChatServer(sshPort, sv, rejectMessage, serverFullMessage, sshSettings);
 				sshServer.Start();
 			}
 
