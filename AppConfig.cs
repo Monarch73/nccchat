@@ -18,17 +18,29 @@ namespace chat
 	public sealed class IrcSettings
 	{
 		public const int DefaultPort = 6667;
+		public const int DefaultTlsPort = 0;
 		public const string DefaultServerName = "nccchat.local";
 		public const bool DefaultAutoJoinLobby = true;
 		public const int DefaultPingIntervalSeconds = 60;
 		public const int MinPingIntervalSeconds = 5;
 		public const int DefaultIdleTimeoutSeconds = 0;
+		public const int DefaultFloodBurst = 15;
+		public const int DefaultFloodLinesPerSecond = 3;
+		public const int DefaultMaxPendingConnections = 32;
 
 		public int Port { get; init; } = DefaultPort;
+		public int TlsPort { get; init; } = DefaultTlsPort;
+		public string TlsCertPath { get; init; }
+		public string TlsKeyPath { get; init; }
+		public string TlsCertPassword { get; init; }
 		public string ServerName { get; init; } = DefaultServerName;
 		public bool AutoJoinLobby { get; init; } = DefaultAutoJoinLobby;
 		public TimeSpan PingInterval { get; init; } = TimeSpan.FromSeconds(DefaultPingIntervalSeconds);
 		public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(DefaultIdleTimeoutSeconds);
+		public int FloodBurst { get; init; } = DefaultFloodBurst;
+		public int FloodLinesPerSecond { get; init; } = DefaultFloodLinesPerSecond;
+		public int MaxPendingConnections { get; init; } = DefaultMaxPendingConnections;
+		public bool IsEnabled => Port > 0 || TlsPort > 0;
 	}
 
 	public static class AppConfig
@@ -70,25 +82,46 @@ namespace chat
 		public static IrcSettings LoadIrcSettings(string cliPortArg = null)
 		{
 			int port = IrcSettings.DefaultPort;
+			int tlsPort = IrcSettings.DefaultTlsPort;
+			string tlsCertPath = null;
+			string tlsKeyPath = null;
+			string tlsCertPassword = null;
 			string serverName = IrcSettings.DefaultServerName;
 			bool autoJoinLobby = IrcSettings.DefaultAutoJoinLobby;
 			int pingIntervalSeconds = IrcSettings.DefaultPingIntervalSeconds;
 			int idleTimeoutSeconds = IrcSettings.DefaultIdleTimeoutSeconds;
+			int floodBurst = IrcSettings.DefaultFloodBurst;
+			int floodLinesPerSecond = IrcSettings.DefaultFloodLinesPerSecond;
+			int maxPendingConnections = IrcSettings.DefaultMaxPendingConnections;
 
 			string settingsPath = ResolveAppSettingsPath();
 			if (settingsPath != null)
 			{
-				TryLoadIrcFromJson(settingsPath, ref port, ref serverName, ref autoJoinLobby, ref pingIntervalSeconds, ref idleTimeoutSeconds);
+				TryLoadIrcFromJson(
+					settingsPath,
+					ref port,
+					ref tlsPort,
+					ref tlsCertPath,
+					ref tlsKeyPath,
+					ref tlsCertPassword,
+					ref serverName,
+					ref autoJoinLobby,
+					ref pingIntervalSeconds,
+					ref idleTimeoutSeconds,
+					ref floodBurst,
+					ref floodLinesPerSecond,
+					ref maxPendingConnections);
 			}
 
 			// Port: CLI arg > CHAT_IRC_PORT > Irc__Port > appsettings.json > default (6667)
 			port = ResolvePortOverride(cliPortArg, "CHAT_IRC_PORT", "Irc__Port", port, allowZeroToDisable: true);
+			tlsPort = ResolvePortOverride(null, "CHAT_IRC_TLS_PORT", "Irc__TlsPort", tlsPort, allowZeroToDisable: true);
 
-			string envServerName = Environment.GetEnvironmentVariable("CHAT_IRC_SERVER_NAME")?.Trim();
-			if (string.IsNullOrEmpty(envServerName))
-			{
-				envServerName = Environment.GetEnvironmentVariable("Irc__ServerName")?.Trim();
-			}
+			tlsCertPath = ResolveStringEnvOverride("CHAT_IRC_TLS_CERT_PATH", "Irc__TlsCertPath", tlsCertPath);
+			tlsKeyPath = ResolveStringEnvOverride("CHAT_IRC_TLS_KEY_PATH", "Irc__TlsKeyPath", tlsKeyPath);
+			tlsCertPassword = ResolveStringEnvOverride("CHAT_IRC_TLS_CERT_PASSWORD", "Irc__TlsCertPassword", tlsCertPassword);
+
+			string envServerName = ResolveStringEnvOverride("CHAT_IRC_SERVER_NAME", "Irc__ServerName", null);
 			if (!string.IsNullOrEmpty(envServerName))
 			{
 				string sanitized = SanitizeServerName(envServerName);
@@ -114,13 +147,41 @@ namespace chat
 				minPositiveValue: 1,
 				allowZeroToDisable: true);
 
+			floodBurst = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_IRC_FLOOD_BURST",
+				fallbackEnvVar: "Irc__FloodBurst",
+				currentValue: floodBurst,
+				minPositiveValue: 1,
+				allowZeroToDisable: false);
+
+			floodLinesPerSecond = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_IRC_FLOOD_RATE",
+				fallbackEnvVar: "Irc__FloodLinesPerSecond",
+				currentValue: floodLinesPerSecond,
+				minPositiveValue: 1,
+				allowZeroToDisable: true);
+
+			maxPendingConnections = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_IRC_MAX_PENDING",
+				fallbackEnvVar: "Irc__MaxPendingConnections",
+				currentValue: maxPendingConnections,
+				minPositiveValue: 1,
+				allowZeroToDisable: false);
+
 			return new IrcSettings
 			{
 				Port = port,
+				TlsPort = tlsPort,
+				TlsCertPath = tlsCertPath,
+				TlsKeyPath = tlsKeyPath,
+				TlsCertPassword = tlsCertPassword,
 				ServerName = serverName,
 				AutoJoinLobby = autoJoinLobby,
 				PingInterval = pingIntervalSeconds > 0 ? TimeSpan.FromSeconds(pingIntervalSeconds) : TimeSpan.Zero,
-				IdleTimeout = idleTimeoutSeconds > 0 ? TimeSpan.FromSeconds(idleTimeoutSeconds) : TimeSpan.Zero
+				IdleTimeout = idleTimeoutSeconds > 0 ? TimeSpan.FromSeconds(idleTimeoutSeconds) : TimeSpan.Zero,
+				FloodBurst = floodBurst,
+				FloodLinesPerSecond = floodLinesPerSecond,
+				MaxPendingConnections = maxPendingConnections
 			};
 		}
 
@@ -174,10 +235,17 @@ namespace chat
 		private static void TryLoadIrcFromJson(
 			string path,
 			ref int port,
+			ref int tlsPort,
+			ref string tlsCertPath,
+			ref string tlsKeyPath,
+			ref string tlsCertPassword,
 			ref string serverName,
 			ref bool autoJoinLobby,
 			ref int pingIntervalSeconds,
-			ref int idleTimeoutSeconds)
+			ref int idleTimeoutSeconds,
+			ref int floodBurst,
+			ref int floodLinesPerSecond,
+			ref int maxPendingConnections)
 		{
 			try
 			{
@@ -193,6 +261,32 @@ namespace chat
 					if (TryReadPort(ircSection, "Irc", "Port", allowZeroToDisable: true, out int parsedPort))
 					{
 						port = parsedPort;
+					}
+
+					if (TryReadPort(ircSection, "Irc", "TlsPort", allowZeroToDisable: true, out int parsedTlsPort))
+					{
+						tlsPort = parsedTlsPort;
+					}
+
+					if (TryGetPropertyIgnoreCase(ircSection, "TlsCertPath", out JsonElement certEl) &&
+					    certEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrWhiteSpace(certEl.GetString()))
+					{
+						tlsCertPath = certEl.GetString().Trim();
+					}
+
+					if (TryGetPropertyIgnoreCase(ircSection, "TlsKeyPath", out JsonElement keyEl) &&
+					    keyEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrWhiteSpace(keyEl.GetString()))
+					{
+						tlsKeyPath = keyEl.GetString().Trim();
+					}
+
+					if (TryGetPropertyIgnoreCase(ircSection, "TlsCertPassword", out JsonElement pwEl) &&
+					    pwEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrEmpty(pwEl.GetString()))
+					{
+						tlsCertPassword = pwEl.GetString();
 					}
 
 					if (TryGetPropertyIgnoreCase(ircSection, "ServerName", out JsonElement nameEl) &&
@@ -231,12 +325,37 @@ namespace chat
 					{
 						idleTimeoutSeconds = parsedIdle;
 					}
+
+					if (TryReadSeconds(ircSection, "Irc", "FloodBurst", minPositiveValue: 1, allowZeroToDisable: false, out int parsedBurst))
+					{
+						floodBurst = parsedBurst;
+					}
+
+					if (TryReadSeconds(ircSection, "Irc", "FloodLinesPerSecond", minPositiveValue: 1, allowZeroToDisable: true, out int parsedRate))
+					{
+						floodLinesPerSecond = parsedRate;
+					}
+
+					if (TryReadSeconds(ircSection, "Irc", "MaxPendingConnections", minPositiveValue: 1, allowZeroToDisable: false, out int parsedMaxPending))
+					{
+						maxPendingConnections = parsedMaxPending;
+					}
 				}
 			}
 			catch (Exception ex)
 			{
 				Console.WriteLine("Warning: failed to read {0}: {1}", path, ex.Message);
 			}
+		}
+
+		private static string ResolveStringEnvOverride(string primaryEnvVar, string fallbackEnvVar, string currentValue)
+		{
+			string raw = Environment.GetEnvironmentVariable(primaryEnvVar)?.Trim();
+			if (string.IsNullOrEmpty(raw) && !string.IsNullOrEmpty(fallbackEnvVar))
+			{
+				raw = Environment.GetEnvironmentVariable(fallbackEnvVar)?.Trim();
+			}
+			return string.IsNullOrEmpty(raw) ? currentValue : raw;
 		}
 
 		private static JsonDocument ParseJsonFile(string path)

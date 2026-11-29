@@ -135,6 +135,16 @@ namespace chat
 			return FormatInternal(prefix, command, middleParameters, trailing ?? string.Empty, hasTrailing: true);
 		}
 
+		public static string PrependServerTimeTag(string formattedLine, DateTime utcNow)
+		{
+			if (string.IsNullOrEmpty(formattedLine))
+			{
+				return formattedLine;
+			}
+
+			return "@time=" + utcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") + " " + formattedLine;
+		}
+
 		private static string FormatInternal(string prefix, string command, string[] middleParameters, string trailing, bool hasTrailing)
 		{
 			StringBuilder sb = new StringBuilder(128);

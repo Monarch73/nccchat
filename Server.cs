@@ -397,6 +397,33 @@ namespace chat
 			}
 		}
 
+		public static bool TryRenameClient(IChatClient client, string newUsername, out string oldUsername)
+		{
+			oldUsername = client?.Username;
+			if (client == null || !client.IsActive || string.IsNullOrWhiteSpace(newUsername) || IsReservedUsername(newUsername))
+			{
+				return false;
+			}
+
+			lock (clientsLock)
+			{
+				foreach (IChatClient existing in clients.Values)
+				{
+					if (!ReferenceEquals(existing, client) &&
+					    existing.IsActive &&
+					    string.Equals(existing.Username, newUsername, StringComparison.OrdinalIgnoreCase))
+					{
+						return false;
+					}
+				}
+
+				oldUsername = client.Username;
+				client.Username = newUsername;
+				client.Prefs.SetAlias(newUsername);
+				return true;
+			}
+		}
+
 		public static IChatClient UpgradeOnlineUserToAdmin(string username)
 		{
 			lock (clientsLock)
@@ -848,6 +875,18 @@ namespace chat
 				if (client.IsActive)
 				{
 					client.OnUserPromotedToAdmin(promotedUser);
+				}
+			}
+		}
+
+		public static void BroadcastUserRenamed(IChatClient renamedUser, string oldUsername, string newUsername)
+		{
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserRenamed(renamedUser, oldUsername, newUsername);
 				}
 			}
 		}

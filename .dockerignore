@@ -8,6 +8,7 @@ data
 *.db-wal
 *.db-shm
 ssh_host_*_key.pem
+irc_tls_*.pem
 *.pidb
 *.user
 Changelog.txt

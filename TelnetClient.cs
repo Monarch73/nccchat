@@ -1011,6 +1011,11 @@ namespace chat
 			this.SendInterruptMessage(string.Format("({0}) {1} >>> ADMIN\r\n", promotedUser.SlotNumber, promotedUser.Username));
 		}
 
+		public void OnUserRenamed(IChatClient renamedUser, string oldUsername, string newUsername)
+		{
+			this.SendInterruptMessage(string.Format("--- ({0}) {1} is now known as {2} ---\r\n", renamedUser.SlotNumber, oldUsername, newUsername));
+		}
+
 		public void OnSystemNotice(string message)
 		{
 			if (string.IsNullOrEmpty(message))

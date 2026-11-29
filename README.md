@@ -64,10 +64,14 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
   },
   "Irc": {
     "Port": 6667,
+    "TlsPort": 0,
     "ServerName": "nccchat.local",
     "AutoJoinLobby": true,
     "PingIntervalSeconds": 60,
-    "IdleTimeoutSeconds": 0
+    "IdleTimeoutSeconds": 0,
+    "FloodBurst": 15,
+    "FloodLinesPerSecond": 3,
+    "MaxPendingConnections": 32
   }
 }
 ```
@@ -76,7 +80,12 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
 | --- | --- | --- |
 | `CHAT_PORT` | `9000` | Telnet TCP listening port (overridden by 1st CLI argument) |
 | `CHAT_SSH_PORT` | `2222` | SSH TCP listening port (overridden by 2nd CLI argument; set to `0` or `off` to disable SSH) |
-| `CHAT_IRC_PORT` | `6667` | IRC TCP listening port (overridden by 3rd CLI argument; set to `0` or `off` to disable IRC) |
+| `CHAT_IRC_PORT` | `6667` | IRC TCP listening port (overridden by 3rd CLI argument; set to `0` or `off` to disable plain IRC) |
+| `CHAT_IRC_TLS_PORT` | `0` (disabled) | Optional IRC-over-TLS listening port (e.g. `6697`; auto-generates and persists `irc_tls_cert.pem`/`irc_tls_key.pem` if no cert path is given) |
+| `CHAT_IRC_TLS_CERT_PATH` | *(auto-generated)* | Path to PEM certificate or `.pfx`/`.p12` file for IRC TLS |
+| `CHAT_IRC_TLS_KEY_PATH` | *(auto-generated)* | Path to PEM private key file for IRC TLS (optional for `.pfx` or combined PEM) |
+| `CHAT_IRC_TLS_CERT_PASSWORD` | *(empty)* | Password for `.pfx`/`.p12` IRC TLS certificate |
+| `CHAT_IRC_TLS_CERT_DIR` | `CHAT_SSH_KEY_DIR` or DB dir | Directory where auto-generated IRC TLS PEM files are persisted |
 | `CHAT_DB_PATH` | `chat.db` | Path to the SQLite database file (parent directories are created automatically) |
 | `CHAT_SSH_KEY_DIR` | Directory of `CHAT_DB_PATH` (or `.`) | Directory where auto-generated `ssh_host_ecdsa_key.pem` and `ssh_host_rsa_key.pem` host keys are persisted |
 | `CHAT_SSH_IDLE_TIMEOUT` | `1800` (from `appsettings.json`) | SSH inactivity timeout in seconds before disconnecting an idle client; set to `0`, `off`, or `disabled` for no idle timeout (also supports `Ssh__IdleTimeoutSeconds`) |
@@ -85,6 +94,9 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
 | `CHAT_IRC_AUTO_JOIN_LOBBY` | `true` | Automatically join newly registered IRC clients into `#Lobby` (also supports `Irc__AutoJoinLobby`) |
 | `CHAT_IRC_PING_INTERVAL` | `60` | Interval in seconds between server-side IRC `PING` keepalives (min `5`, or `0`/`off` to disable; also supports `Irc__PingIntervalSeconds`) |
 | `CHAT_IRC_IDLE_TIMEOUT` | `0` | IRC inactivity timeout in seconds (`0` / `off` = disabled; also supports `Irc__IdleTimeoutSeconds`) |
+| `CHAT_IRC_FLOOD_BURST` | `15` | Per-client IRC flood token bucket burst size (also supports `Irc__FloodBurst`) |
+| `CHAT_IRC_FLOOD_RATE` | `3` | Per-client IRC flood refill rate in lines/sec (`0` / `off` = disabled; also supports `Irc__FloodLinesPerSecond`) |
+| `CHAT_IRC_MAX_PENDING` | `32` | Maximum concurrent unregistered IRC handshakes (also supports `Irc__MaxPendingConnections`) |
 
 ---
 

@@ -10,10 +10,12 @@ services:
       - "${CHAT_PORT:-9000}:9000"
       - "${CHAT_SSH_PORT:-2222}:2222"
       - "${CHAT_IRC_PORT:-6667}:6667"
+      - "${CHAT_IRC_TLS_PORT:-6697}:6697"
     environment:
       CHAT_PORT: "9000"
       CHAT_SSH_PORT: "2222"
       CHAT_IRC_PORT: "6667"
+      CHAT_IRC_TLS_PORT: "${CHAT_IRC_TLS_PORT:-6697}"
       CHAT_DB_PATH: "/data/chat.db"
       CHAT_SSH_IDLE_TIMEOUT: "${CHAT_SSH_IDLE_TIMEOUT:-1800}"
       CHAT_IRC_IDLE_TIMEOUT: "${CHAT_IRC_IDLE_TIMEOUT:-0}"

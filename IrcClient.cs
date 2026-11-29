@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,18 +19,22 @@ namespace chat
 		private const int MaxInboundLineBytes = 1024;
 		private const int ReadBufferSize = 4096;
 		private const int MaxMissedPings = 3;
+		private const double FloodDisconnectDebtThreshold = -5.0;
 		private static readonly TimeSpan RegistrationTimeout = TimeSpan.FromSeconds(30);
+		private static readonly TimeSpan TlsHandshakeTimeout = TimeSpan.FromSeconds(15);
 		private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(int.MaxValue - 1);
 
 		private readonly TcpClient tcpClient;
 		private readonly Server chatServer;
 		private readonly IrcSettings settings;
 		private readonly DateTime serverCreatedAtUtc;
+		private readonly X509Certificate2 tlsCertificate;
+		private readonly Action onHandshakeFinished;
 		private readonly string remoteIp;
 		private readonly object stateLock = new object();
 		private readonly object writeLock = new object();
 
-		private NetworkStream stream;
+		private Stream stream;
 		private Timer registrationTimer;
 		private Timer pingTimer;
 		private Timer idleTimer;
@@ -36,7 +43,13 @@ namespace chat
 		private string pendingPassword;
 		private bool userReceived = false;
 		private bool capNegotiating = false;
+		private volatile bool capEchoMessage = false;
+		private volatile bool capServerTime = false;
 		private bool inIrcChannel = false;
+
+		private double floodTokens;
+		private long lastFloodRefillTimestamp;
+		private bool floodWarningSent = false;
 
 		private long lastInboundTimestamp;
 		private long lastUserActivityTimestamp;
@@ -54,24 +67,31 @@ namespace chat
 		public UserRole Role { get => this.userRole; set => this.userRole = value; }
 		public UserPrefs Prefs { get; }
 		public bool IsActive => this.clientState == ChatClientState.Active;
+		public bool IsSecureConnection => this.tlsCertificate != null;
 
 		public IrcClient(
 			TcpClient tcpClient,
 			Server chatServer,
 			int slotNumber,
 			IrcSettings settings,
-			DateTime serverCreatedAtUtc)
+			DateTime serverCreatedAtUtc,
+			X509Certificate2 tlsCertificate = null,
+			Action onHandshakeFinished = null)
 		{
 			this.tcpClient = tcpClient ?? throw new ArgumentNullException(nameof(tcpClient));
 			this.chatServer = chatServer ?? throw new ArgumentNullException(nameof(chatServer));
 			this.SlotNumber = slotNumber;
 			this.settings = settings ?? new IrcSettings();
 			this.serverCreatedAtUtc = serverCreatedAtUtc;
+			this.tlsCertificate = tlsCertificate;
+			this.onHandshakeFinished = onHandshakeFinished;
 			this.Prefs = new UserPrefs();
 
 			long now = Stopwatch.GetTimestamp();
 			this.lastInboundTimestamp = now;
 			this.lastUserActivityTimestamp = now;
+			this.lastFloodRefillTimestamp = now;
+			this.floodTokens = this.settings.FloodBurst;
 
 			try
 			{
@@ -94,16 +114,49 @@ namespace chat
 
 		public void Run()
 		{
+			_ = RunAsync();
+		}
+
+		private async Task RunAsync()
+		{
 			try
 			{
-				NetworkStream ns = this.tcpClient.GetStream();
+				Stream activeStream = this.tcpClient.GetStream();
+
+				if (this.tlsCertificate != null)
+				{
+					SslStream sslStream = new SslStream(activeStream, leaveInnerStreamOpen: false);
+					try
+					{
+						using CancellationTokenSource handshakeCts = new CancellationTokenSource(TlsHandshakeTimeout);
+						SslServerAuthenticationOptions tlsOptions = new SslServerAuthenticationOptions
+						{
+							ServerCertificate = this.tlsCertificate,
+							ClientCertificateRequired = false,
+							EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+							CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+						};
+
+						await sslStream.AuthenticateAsServerAsync(tlsOptions, handshakeCts.Token).ConfigureAwait(false);
+						activeStream = sslStream;
+					}
+					catch (Exception ex)
+					{
+						try { sslStream.Dispose(); } catch { }
+						Console.WriteLine("IRC TLS handshake failed for {0}: {1}", this.remoteIp ?? "unknown", ex.Message);
+						UnexpectedClose("TLS handshake failed", sendErrorLine: false);
+						return;
+					}
+				}
+
 				lock (writeLock)
 				{
 					if (Volatile.Read(ref disconnected) != 0)
 					{
+						try { activeStream.Dispose(); } catch { }
 						return;
 					}
-					this.stream = ns;
+					this.stream = activeStream;
 				}
 
 				lock (stateLock)
@@ -114,7 +167,7 @@ namespace chat
 					}
 				}
 
-				_ = ReadLoopAsync(ns);
+				await ReadLoopAsync(activeStream).ConfigureAwait(false);
 			}
 			catch
 			{
@@ -122,7 +175,7 @@ namespace chat
 			}
 		}
 
-		private async Task ReadLoopAsync(NetworkStream ns)
+		private async Task ReadLoopAsync(Stream activeStream)
 		{
 			byte[] readBuf = new byte[ReadBufferSize];
 			byte[] lineBuf = new byte[MaxInboundLineBytes];
@@ -133,7 +186,7 @@ namespace chat
 			{
 				while (Volatile.Read(ref disconnected) == 0)
 				{
-					int bytesRead = await ns.ReadAsync(readBuf, 0, readBuf.Length).ConfigureAwait(false);
+					int bytesRead = await activeStream.ReadAsync(readBuf, 0, readBuf.Length).ConfigureAwait(false);
 					if (bytesRead <= 0)
 					{
 						break;
@@ -240,6 +293,11 @@ namespace chat
 				return;
 			}
 
+			if (!CheckFloodLimit())
+			{
+				return;
+			}
+
 			Volatile.Write(ref lastUserActivityTimestamp, Stopwatch.GetTimestamp());
 
 			switch (msg.Command)
@@ -318,8 +376,68 @@ namespace chat
 			}
 		}
 
+		private bool CheckFloodLimit()
+		{
+			if (this.settings.FloodLinesPerSecond <= 0)
+			{
+				return true;
+			}
+
+			bool disconnectFlood = false;
+			bool sendWarning = false;
+			bool allowCommand = true;
+
+			lock (stateLock)
+			{
+				long now = Stopwatch.GetTimestamp();
+				double elapsedSeconds = Stopwatch.GetElapsedTime(this.lastFloodRefillTimestamp, now).TotalSeconds;
+				this.lastFloodRefillTimestamp = now;
+
+				this.floodTokens = Math.Min(
+					this.settings.FloodBurst,
+					this.floodTokens + elapsedSeconds * this.settings.FloodLinesPerSecond);
+
+				this.floodTokens -= 1.0;
+
+				if (this.floodTokens < FloodDisconnectDebtThreshold)
+				{
+					disconnectFlood = true;
+					allowCommand = false;
+				}
+				else if (this.floodTokens < 0.0)
+				{
+					allowCommand = false;
+					if (!this.floodWarningSent)
+					{
+						this.floodWarningSent = true;
+						sendWarning = true;
+					}
+				}
+				else if (this.floodTokens >= 1.0)
+				{
+					this.floodWarningSent = false;
+				}
+			}
+
+			if (disconnectFlood)
+			{
+				Console.WriteLine("IRC client {0} ({1}) disconnected for excess flood.",
+					this.remoteIp ?? "unknown", this.Username ?? "unregistered");
+				UnexpectedClose("Excess Flood", sendErrorLine: true);
+				return false;
+			}
+
+			if (sendWarning)
+			{
+				SendNoticeFromServer("You are sending commands too fast; please slow down.");
+			}
+
+			return allowCommand;
+		}
+
 		private void HandleCap(IrcMessage msg)
 		{
+			const string SupportedCaps = "echo-message server-time";
 			string sub = (msg.GetParam(0) ?? string.Empty).ToUpperInvariant();
 			string target = CurrentNickOrStar();
 
@@ -333,23 +451,64 @@ namespace chat
 							this.capNegotiating = true;
 						}
 					}
-					SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "CAP", "", target, "LS"));
+					SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "CAP", SupportedCaps, target, "LS"), includeServerTime: false);
 					break;
 
 				case "LIST":
-					SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "CAP", "", target, "LIST"));
+					List<string> activeCaps = new List<string>(2);
+					if (this.capEchoMessage) activeCaps.Add("echo-message");
+					if (this.capServerTime) activeCaps.Add("server-time");
+					SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "CAP", string.Join(" ", activeCaps), target, "LIST"), includeServerTime: false);
 					break;
 
 				case "REQ":
+				{
+					string rawReq = msg.GetParam(1)?.Trim() ?? string.Empty;
+					string[] tokens = rawReq.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+					bool allValid = tokens.Length > 0;
+					bool nextEcho = this.capEchoMessage;
+					bool nextTime = this.capServerTime;
+
+					foreach (string token in tokens)
+					{
+						bool removing = token.StartsWith("-", StringComparison.Ordinal);
+						string capName = removing ? token.Substring(1) : token;
+						if (string.Equals(capName, "echo-message", StringComparison.OrdinalIgnoreCase))
+						{
+							nextEcho = !removing;
+						}
+						else if (string.Equals(capName, "server-time", StringComparison.OrdinalIgnoreCase))
+						{
+							nextTime = !removing;
+						}
+						else
+						{
+							allValid = false;
+							break;
+						}
+					}
+
 					lock (stateLock)
 					{
 						if (!this.IsActive)
 						{
 							this.capNegotiating = true;
 						}
+						if (allValid)
+						{
+							this.capEchoMessage = nextEcho;
+							this.capServerTime = nextTime;
+						}
 					}
-					SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "CAP", msg.GetParam(1) ?? string.Empty, target, "NAK"));
+
+					SendLine(IrcMessage.FormatWithTrailing(
+						this.settings.ServerName,
+						"CAP",
+						rawReq,
+						target,
+						allValid ? "ACK" : "NAK"), includeServerTime: false);
 					break;
+				}
 
 				case "END":
 					bool shouldComplete = false;
@@ -411,7 +570,38 @@ namespace chat
 				{
 					return;
 				}
-				SendNoticeFromServer("Nickname changes after registration are not supported on nccchat.");
+
+				if (!CheckFloodLimit())
+				{
+					return;
+				}
+
+				this.chatServer.EnqueueAction(() =>
+				{
+					if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+					{
+						return;
+					}
+
+					if (this.Role != UserRole.Guest)
+					{
+						SendNoticeFromServer("Registered/logged-in users cannot change nicknames after authentication.");
+						return;
+					}
+
+					if (string.Equals(requested, this.Username, StringComparison.OrdinalIgnoreCase))
+					{
+						return;
+					}
+
+					if (!Server.TryRenameClient(this, requested, out string oldNick))
+					{
+						SendNumeric(433, requested, "Nickname is already in use");
+						return;
+					}
+
+					Server.BroadcastUserRenamed(this, oldNick, requested);
+				});
 				return;
 			}
 
@@ -487,6 +677,7 @@ namespace chat
 			}
 
 			try { regTimerToDispose?.Dispose(); } catch { }
+			try { this.onHandshakeFinished?.Invoke(); } catch { }
 
 			SendWelcomeBurst();
 
@@ -1384,6 +1575,11 @@ namespace chat
 				SendNumeric(313, target.Username, "is an IRC operator (Chat Admin)");
 			}
 
+			if (target is IrcClient ircTarget && ircTarget.IsSecureConnection)
+			{
+				SendNumeric(671, target.Username, "is using a secure connection");
+			}
+
 			string chanEntry = (target.Prefs.IsChannelOP() ? "@" : "") + IrcFormatting.ToIrcChannelName(target.Prefs.GetChannelName());
 			SendNumeric(319, target.Username, chanEntry);
 			SendNumeric(318, target.Username, "End of /WHOIS list.");
@@ -2004,8 +2200,9 @@ namespace chat
 			try { regTimer?.Dispose(); } catch { }
 			try { pTimer?.Dispose(); } catch { }
 			try { iTimer?.Dispose(); } catch { }
+			try { this.onHandshakeFinished?.Invoke(); } catch { }
 
-			NetworkStream streamToClose;
+			Stream streamToClose;
 			lock (writeLock)
 			{
 				streamToClose = this.stream;
@@ -2054,14 +2251,23 @@ namespace chat
 			SendLine(IrcMessage.FormatWithTrailing(serviceName + "!service@" + IrcFormatting.VirtualHost, "NOTICE", text, CurrentNickOrStar()));
 		}
 
-		private bool SendLine(string formattedLine)
+		private bool SendLine(string formattedLine, bool includeServerTime = true)
 		{
 			if (string.IsNullOrEmpty(formattedLine))
 			{
 				return true;
 			}
 
-			byte[] data = Encoding.UTF8.GetBytes(formattedLine);
+			string wireLine = formattedLine;
+			if (includeServerTime &&
+			    this.capServerTime &&
+			    !formattedLine.StartsWith("ERROR ", StringComparison.Ordinal) &&
+			    !formattedLine.StartsWith("PING ", StringComparison.Ordinal))
+			{
+				wireLine = IrcMessage.PrependServerTimeTag(formattedLine, DateTime.UtcNow);
+			}
+
+			byte[] data = Encoding.UTF8.GetBytes(wireLine);
 			lock (writeLock)
 			{
 				if (this.stream == null)
@@ -2072,6 +2278,7 @@ namespace chat
 				try
 				{
 					this.stream.Write(data, 0, data.Length);
+					this.stream.Flush();
 					return true;
 				}
 				catch
@@ -2098,7 +2305,12 @@ namespace chat
 
 		public void OnChannelMessage(IChatClient sender, int channelNumber, string channelName, string verb, string message, bool isAction = false)
 		{
-			if (sender == null || ReferenceEquals(sender, this) || !IsJoinedToChannel(channelNumber))
+			if (sender == null || !IsJoinedToChannel(channelNumber))
+			{
+				return;
+			}
+
+			if (ReferenceEquals(sender, this) && !this.capEchoMessage)
 			{
 				return;
 			}
@@ -2145,7 +2357,18 @@ namespace chat
 
 		public void OnWhisperSent(IChatClient target, string message)
 		{
-			// IRC clients display sent private messages locally; do not echo back
+			if (!this.IsActive || !this.capEchoMessage || target == null)
+			{
+				return;
+			}
+
+			string clean = IrcFormatting.StripAnsiForIrc(message);
+			if (clean.Length == 0)
+			{
+				return;
+			}
+
+			SendLine(IrcMessage.FormatWithTrailing(IrcFormatting.FormatHostmask(this), "PRIVMSG", clean, target.Username));
 		}
 
 		public void OnUserJoinedChat(IChatClient joinedUser)
@@ -2334,6 +2557,19 @@ namespace chat
 				"NOTICE",
 				string.Format("({0}) {1} is now an Admin", promotedUser.SlotNumber, promotedUser.Username),
 				this.Username));
+		}
+
+		public void OnUserRenamed(IChatClient renamedUser, string oldUsername, string newUsername)
+		{
+			if (!this.IsActive || renamedUser == null)
+			{
+				return;
+			}
+
+			SendLine(IrcMessage.FormatWithTrailing(
+				IrcFormatting.FormatHostmask(oldUsername, renamedUser.SlotNumber),
+				"NICK",
+				newUsername));
 		}
 
 		public void OnSystemNotice(string message)

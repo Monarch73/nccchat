@@ -26,7 +26,8 @@ namespace chat
 				Console.WriteLine("SSH keepalive interval: " + (sshSettings.KeepaliveInterval > TimeSpan.Zero ? ((int)sshSettings.KeepaliveInterval.TotalSeconds) + "s" : "disabled"));
 			}
 			Console.WriteLine("IRC port used: " + (ircSettings.Port > 0 ? ircSettings.Port.ToString() : "disabled"));
-			if (ircSettings.Port > 0)
+			Console.WriteLine("IRC TLS port used: " + (ircSettings.TlsPort > 0 ? ircSettings.TlsPort.ToString() : "disabled"));
+			if (ircSettings.IsEnabled)
 			{
 				Console.WriteLine("IRC server name: " + ircSettings.ServerName);
 				Console.WriteLine("IRC ping interval: " + (ircSettings.PingInterval > TimeSpan.Zero ? ((int)ircSettings.PingInterval.TotalSeconds) + "s" : "disabled"));
@@ -52,7 +53,7 @@ namespace chat
 			}
 
 			IrcChatServer ircServer = null;
-			if (ircSettings.Port > 0)
+			if (ircSettings.IsEnabled)
 			{
 				ircServer = new IrcChatServer(sv, ircSettings);
 				ircServer.Start();
