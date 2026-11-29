@@ -42,8 +42,7 @@ namespace chat
 
 			Dictionary<int, IChatClient> clients = new Dictionary<int, IChatClient>();
 			Server sv = new Server(clients);
-			TcpListener tcpServer = new TcpListener(IPAddress.Any, port);
-			tcpServer.Start();
+			TcpListener tcpServer = NetworkHelper.CreateAndStartListener(port, out bool telnetDualStack);
 
 			SshChatServer sshServer = null;
 			if (sshPort > 0)
@@ -83,7 +82,7 @@ namespace chat
 				RequestShutdown();
 			});
 
-			Console.WriteLine("Telnet Chat Server started on {0}.", tcpServer.LocalEndpoint);
+			Console.WriteLine("Telnet Chat Server started on {0}.", NetworkHelper.FormatListenEndpoint(tcpServer.LocalEndpoint, telnetDualStack));
 
 			try
 			{
@@ -116,7 +115,7 @@ namespace chat
 							continue;
 						}
 
-						string ip = remoteEndPoint.Address.ToString();
+						string ip = NetworkHelper.NormalizeIp(remoteEndPoint.Address);
 
 						if (!Server.TryRegisterClient(
 							ip,

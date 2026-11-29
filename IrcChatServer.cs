@@ -35,15 +35,9 @@ namespace chat
 			this.chatServer = chatServer ?? throw new ArgumentNullException(nameof(chatServer));
 			this.settings = settings ?? new IrcSettings();
 
-			if (this.settings.Port > 0)
-			{
-				this.plainListener = new TcpListener(IPAddress.Any, this.settings.Port);
-			}
-
 			if (this.settings.TlsPort > 0)
 			{
 				this.tlsCertificate = LoadOrGenerateTlsCertificate(this.settings);
-				this.tlsListener = new TcpListener(IPAddress.Any, this.settings.TlsPort);
 			}
 		}
 
@@ -52,6 +46,30 @@ namespace chat
 			if (Interlocked.Exchange(ref running, 1) != 0)
 			{
 				return;
+			}
+
+			bool plainDualStack = false;
+			bool tlsDualStack = false;
+			try
+			{
+				if (this.settings.Port > 0)
+				{
+					this.plainListener = NetworkHelper.CreateAndStartListener(this.settings.Port, out plainDualStack);
+				}
+
+				if (this.settings.TlsPort > 0)
+				{
+					this.tlsListener = NetworkHelper.CreateAndStartListener(this.settings.TlsPort, out tlsDualStack);
+				}
+			}
+			catch
+			{
+				try { this.plainListener?.Stop(); } catch { }
+				try { this.tlsListener?.Stop(); } catch { }
+				this.plainListener = null;
+				this.tlsListener = null;
+				Interlocked.Exchange(ref running, 0);
+				throw;
 			}
 
 			string idleText = this.settings.IdleTimeout > TimeSpan.Zero
@@ -66,7 +84,6 @@ namespace chat
 
 			if (this.plainListener != null)
 			{
-				this.plainListener.Start();
 				this.plainAcceptThread = new Thread(() => AcceptLoop(this.plainListener, useTls: false))
 				{
 					IsBackground = true,
@@ -74,8 +91,8 @@ namespace chat
 				};
 				this.plainAcceptThread.Start();
 
-				Console.WriteLine("IRC Chat Server started on 0.0.0.0:{0} (server: {1}, auto-join #Lobby: {2}, ping: {3}, idle timeout: {4}, flood: {5}).",
-					this.settings.Port,
+				Console.WriteLine("IRC Chat Server started on {0} (server: {1}, auto-join #Lobby: {2}, ping: {3}, idle timeout: {4}, flood: {5}).",
+					NetworkHelper.FormatListenEndpoint(this.plainListener.LocalEndpoint, plainDualStack),
 					this.settings.ServerName,
 					this.settings.AutoJoinLobby ? "on" : "off",
 					pingText,
@@ -85,7 +102,6 @@ namespace chat
 
 			if (this.tlsListener != null)
 			{
-				this.tlsListener.Start();
 				this.tlsAcceptThread = new Thread(() => AcceptLoop(this.tlsListener, useTls: true))
 				{
 					IsBackground = true,
@@ -93,8 +109,8 @@ namespace chat
 				};
 				this.tlsAcceptThread.Start();
 
-				Console.WriteLine("IRC TLS Chat Server started on 0.0.0.0:{0} (cert CN: {1}, thumbprint: {2}).",
-					this.settings.TlsPort,
+				Console.WriteLine("IRC TLS Chat Server started on {0} (cert CN: {1}, thumbprint: {2}).",
+					NetworkHelper.FormatListenEndpoint(this.tlsListener.LocalEndpoint, tlsDualStack),
 					this.tlsCertificate?.Subject ?? "unknown",
 					this.tlsCertificate?.Thumbprint ?? "unknown");
 			}
@@ -185,7 +201,7 @@ namespace chat
 				}
 
 				ConfigureSocket(tcpClient.Client);
-				string ip = remoteEndPoint.Address.ToString();
+				string ip = NetworkHelper.NormalizeIp(remoteEndPoint.Address);
 
 				if (!Server.TryRegisterClient(
 					ip,

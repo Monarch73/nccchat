@@ -24,12 +24,16 @@ namespace chat
 		private static readonly TimeSpan InfiniteSessionPollTimeout = TimeSpan.FromTicks(-10);
 		private static readonly TimeSpan PreShellOpenTimeout = TimeSpan.FromSeconds(30);
 
-		private readonly SshServer sshServer;
 		private readonly Server chatServer;
 		private readonly SshSettings sshSettings;
 		private readonly byte[] rejectMessage;
 		private readonly byte[] serverFullMessage;
 		private readonly int port;
+		private readonly string ecdsaHostKeyPem;
+		private readonly string rsaHostKeyPem;
+
+		private SshServer sshServer;
+		private bool isDualStack;
 
 		public SshChatServer(
 			int port,
@@ -44,12 +48,57 @@ namespace chat
 			this.rejectMessage = rejectMessage ?? Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
 			this.serverFullMessage = serverFullMessage ?? Encoding.ASCII.GetBytes("Server is full. Please check back later.\r\n");
 
-			this.sshServer = new SshServer(new StartingInfo(IPAddress.Any, port, "SSH-2.0-nccchat"));
+			LoadOrGenerateHostKeys(out this.ecdsaHostKeyPem, out this.rsaHostKeyPem);
 
-			LoadOrGenerateHostKeys(this.sshServer);
+			this.isDualStack = Socket.OSSupportsIPv6;
+			this.sshServer = CreateSshServer(this.isDualStack ? IPAddress.IPv6Any : IPAddress.Any);
+		}
 
-			this.sshServer.ConnectionAccepted += OnConnectionAccepted;
-			this.sshServer.ExceptionRaised += (_, ex) =>
+		public void Start()
+		{
+			try
+			{
+				this.sshServer.Start();
+			}
+			catch (SocketException ex) when (this.isDualStack && NetworkHelper.IsIPv6UnsupportedError(ex))
+			{
+				try { this.sshServer.Dispose(); } catch { }
+				this.isDualStack = false;
+				this.sshServer = CreateSshServer(IPAddress.Any);
+				this.sshServer.Start();
+			}
+
+			string idleText = this.sshSettings.IdleTimeout > TimeSpan.Zero
+				? ((int)this.sshSettings.IdleTimeout.TotalSeconds) + "s"
+				: "disabled";
+			string keepaliveText = this.sshSettings.KeepaliveInterval > TimeSpan.Zero
+				? ((int)this.sshSettings.KeepaliveInterval.TotalSeconds) + "s"
+				: "disabled";
+			string endpointText = this.isDualStack
+				? "[::]:" + this.port + " (dual-stack IPv4/IPv6)"
+				: "0.0.0.0:" + this.port;
+			Console.WriteLine("SSH Chat Server started on {0} (idle timeout: {1}, keepalive: {2}).",
+				endpointText, idleText, keepaliveText);
+		}
+
+		public void Stop()
+		{
+			try { this.sshServer?.Stop(); } catch { }
+		}
+
+		public void Dispose()
+		{
+			try { this.sshServer?.Dispose(); } catch { }
+		}
+
+		private SshServer CreateSshServer(IPAddress bindAddress)
+		{
+			SshServer server = new SshServer(new StartingInfo(bindAddress, this.port, "SSH-2.0-nccchat"));
+			server.AddHostKey("ecdsa-sha2-nistp256", this.ecdsaHostKeyPem);
+			server.AddHostKey("rsa-sha2-256", this.rsaHostKeyPem);
+			server.AddHostKey("rsa-sha2-512", this.rsaHostKeyPem);
+			server.ConnectionAccepted += OnConnectionAccepted;
+			server.ExceptionRaised += (_, ex) =>
 			{
 				// Ignore routine disconnect exceptions from abrupt SSH client drops
 				if (!(ex is ObjectDisposedException || ex is IOException || ex is SocketException || ex is SshConnectionException))
@@ -57,32 +106,10 @@ namespace chat
 					Console.WriteLine("SSH error: " + ex.Message);
 				}
 			};
+			return server;
 		}
 
-		public void Start()
-		{
-			this.sshServer.Start();
-			string idleText = this.sshSettings.IdleTimeout > TimeSpan.Zero
-				? ((int)this.sshSettings.IdleTimeout.TotalSeconds) + "s"
-				: "disabled";
-			string keepaliveText = this.sshSettings.KeepaliveInterval > TimeSpan.Zero
-				? ((int)this.sshSettings.KeepaliveInterval.TotalSeconds) + "s"
-				: "disabled";
-			Console.WriteLine("SSH Chat Server started on 0.0.0.0:{0} (idle timeout: {1}, keepalive: {2}).",
-				this.port, idleText, keepaliveText);
-		}
-
-		public void Stop()
-		{
-			try { this.sshServer.Stop(); } catch { }
-		}
-
-		public void Dispose()
-		{
-			try { this.sshServer.Dispose(); } catch { }
-		}
-
-		private static void LoadOrGenerateHostKeys(SshServer server)
+		private static void LoadOrGenerateHostKeys(out string ecdsaPem, out string rsaPem)
 		{
 			string keyDir = ResolveHostKeyDirectory();
 			Directory.CreateDirectory(keyDir);
@@ -90,12 +117,8 @@ namespace chat
 			string ecdsaPath = Path.Combine(keyDir, "ssh_host_ecdsa_key.pem");
 			string rsaPath = Path.Combine(keyDir, "ssh_host_rsa_key.pem");
 
-			string ecdsaPem = LoadOrCreateKeyFile(ecdsaPath, () => KeyGenerator.GenerateECDsaKeyPem("nistp256"));
-			string rsaPem = LoadOrCreateKeyFile(rsaPath, () => KeyGenerator.GenerateRsaKeyPem(2048));
-
-			server.AddHostKey("ecdsa-sha2-nistp256", ecdsaPem);
-			server.AddHostKey("rsa-sha2-256", rsaPem);
-			server.AddHostKey("rsa-sha2-512", rsaPem);
+			ecdsaPem = LoadOrCreateKeyFile(ecdsaPath, () => KeyGenerator.GenerateECDsaKeyPem("nistp256"));
+			rsaPem = LoadOrCreateKeyFile(rsaPath, () => KeyGenerator.GenerateRsaKeyPem(2048));
 
 			Console.WriteLine("SSH host keys directory: " + Path.GetFullPath(keyDir));
 		}
@@ -360,7 +383,7 @@ namespace chat
 				if (SessionSocketField?.GetValue(session) is Socket socket &&
 				    socket.RemoteEndPoint is IPEndPoint endPoint)
 				{
-					return endPoint.Address.ToString();
+					return NetworkHelper.NormalizeIp(endPoint.Address);
 				}
 			}
 			catch

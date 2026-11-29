@@ -97,7 +97,7 @@ namespace chat
 			{
 				if (tcpClient.Client?.RemoteEndPoint is IPEndPoint endPoint)
 				{
-					this.remoteIp = endPoint.Address.ToString();
+					this.remoteIp = NetworkHelper.NormalizeIp(endPoint.Address);
 				}
 			}
 			catch
