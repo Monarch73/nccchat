@@ -5,14 +5,16 @@ services:
       dockerfile: Dockerfile
     image: nccchat:latest
     container_name: nccchat
-    restart: unless-stopped
+    restart: always
     ports:
       - "${CHAT_PORT:-9000}:9000"
+      - "${CHAT_SSH_PORT:-2222}:2222"
     environment:
       CHAT_PORT: "9000"
+      CHAT_SSH_PORT: "2222"
       CHAT_DB_PATH: "/data/chat.db"
     volumes:
-      # Persistent Docker-managed volume for chat.db (default).
+      # Persistent Docker-managed volume for chat.db and SSH host keys (default).
       # To persist to a host directory instead, replace with:
       #   - ./data:/data
       # To run without persistence (ephemeral DB), remove or comment out this volumes block.

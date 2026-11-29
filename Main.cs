@@ -12,34 +12,11 @@ namespace chat
 	{
 		public static void Main(string[] args)
 		{
-			int port = 9000;
-			if (args.Length > 0)
-			{
-				if (int.TryParse(args[0], out int parsedPort) && parsedPort >= 1 && parsedPort <= 65535)
-				{
-					port = parsedPort;
-				}
-				else
-				{
-					Console.WriteLine("Invalid port argument '{0}', falling back to default port {1}.", args[0], port);
-				}
-			}
-			else
-			{
-				string envPort = Environment.GetEnvironmentVariable("CHAT_PORT");
-				if (!string.IsNullOrWhiteSpace(envPort))
-				{
-					if (int.TryParse(envPort.Trim(), out int parsedEnvPort) && parsedEnvPort >= 1 && parsedEnvPort <= 65535)
-					{
-						port = parsedEnvPort;
-					}
-					else
-					{
-						Console.WriteLine("Invalid CHAT_PORT '{0}', falling back to default port {1}.", envPort, port);
-					}
-				}
-			}
-			Console.WriteLine("Port used: " + port);
+			int port = ResolvePort(args.Length > 0 ? args[0] : null, "CHAT_PORT", defaultPort: 9000, allowZeroToDisable: false);
+			int sshPort = ResolvePort(args.Length > 1 ? args[1] : null, "CHAT_SSH_PORT", defaultPort: 2222, allowZeroToDisable: true);
+
+			Console.WriteLine("Telnet port used: " + port);
+			Console.WriteLine("SSH port used: " + (sshPort > 0 ? sshPort.ToString() : "disabled"));
 
 			byte[] rejectMessage = Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
 			byte[] serverFullMessage = Encoding.ASCII.GetBytes("Server is full. Please check back later.\r\n");
@@ -52,6 +29,13 @@ namespace chat
 			TcpListener tcpServer = new TcpListener(IPAddress.Any, port);
 			tcpServer.Start();
 
+			SshChatServer sshServer = null;
+			if (sshPort > 0)
+			{
+				sshServer = new SshChatServer(sshPort, sv, rejectMessage, serverFullMessage);
+				sshServer.Start();
+			}
+
 			int running = 1;
 			void RequestShutdown()
 			{
@@ -59,6 +43,7 @@ namespace chat
 				{
 					Console.WriteLine("\nShutting down chat server...");
 					try { tcpServer.Stop(); } catch { }
+					try { sshServer?.Stop(); } catch { }
 				}
 			}
 
@@ -74,7 +59,7 @@ namespace chat
 				RequestShutdown();
 			});
 
-			Console.WriteLine("Chat Server started on {0}.", tcpServer.LocalEndpoint);
+			Console.WriteLine("Telnet Chat Server started on {0}.", tcpServer.LocalEndpoint);
 
 			try
 			{
@@ -127,7 +112,7 @@ namespace chat
 							continue;
 						}
 
-						Console.WriteLine("Connected clients: " + connectedCount);
+						Console.WriteLine("Connected clients: " + connectedCount + " (Telnet)");
 						ThreadPool.QueueUserWorkItem(_ => telnetClient.Run());
 					}
 					catch (ServerFullException)
@@ -143,10 +128,39 @@ namespace chat
 			}
 			finally
 			{
+				sshServer?.Dispose();
 				sv.Stop();
 				try { tcpServer.Stop(); } catch { }
 				db.Dispose();
 			}
+		}
+
+		private static int ResolvePort(string cliArg, string envVarName, int defaultPort, bool allowZeroToDisable)
+		{
+			string raw = !string.IsNullOrWhiteSpace(cliArg)
+				? cliArg.Trim()
+				: Environment.GetEnvironmentVariable(envVarName)?.Trim();
+
+			if (string.IsNullOrEmpty(raw))
+			{
+				return defaultPort;
+			}
+
+			if (allowZeroToDisable &&
+			    (string.Equals(raw, "0", StringComparison.OrdinalIgnoreCase) ||
+			     string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase) ||
+			     string.Equals(raw, "disabled", StringComparison.OrdinalIgnoreCase)))
+			{
+				return 0;
+			}
+
+			if (int.TryParse(raw, out int parsed) && parsed >= 1 && parsed <= 65535)
+			{
+				return parsed;
+			}
+
+			Console.WriteLine("Invalid port value '{0}' for {1}, falling back to default port {2}.", raw, envVarName, defaultPort);
+			return defaultPort;
 		}
 
 		private static void SendAndClose(TcpClient tcpClient, byte[] message)

@@ -18,9 +18,10 @@ RUN mkdir -p /data && chown ${APP_UID}:${APP_UID} /data
 COPY --from=build --chown=${APP_UID}:${APP_UID} /app/publish ./
 
 ENV CHAT_PORT=9000
+ENV CHAT_SSH_PORT=2222
 ENV CHAT_DB_PATH=/data/chat.db
 
-EXPOSE 9000
+EXPOSE 9000 2222
 VOLUME ["/data"]
 
 USER ${APP_UID}

@@ -3,5 +3,6 @@ obj/
 chat.db
 chat.db-wal
 chat.db-shm
+ssh_host_*_key.pem
 .vs/
 *.user

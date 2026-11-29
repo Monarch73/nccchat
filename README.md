@@ -19,13 +19,14 @@ In the late 1980s and early 1990s — before the public Internet became widespre
 
 - **~1991–1993 (Original BBS version):** Written by **Niels Huesken** in **ANSI C** on an **SCO UNIX OpenDesktop** BBS. Rather than using TCP/IP sockets, concurrent dial-in and shell sessions communicated with the chat backend via **UNIX named pipes (FIFOs)**.
 - **2011–2012 (Mono C# recreation):** Recreated from memory by **Niels Huesken** in C# using MonoDevelop (and extended by **Markus Feilen**), preserving the original chat's mechanics and classic terminal feel while replacing UNIX named pipes with TCP/Telnet connections and adding SQLite-backed user registration.
-- **Modernization (.NET 10 & Docker):** Migrated from Mono / `Mono.Data.Sqlite` to **.NET 10** and `Microsoft.Data.Sqlite`, with salted PBKDF2 password hashing, RFC 854 Telnet IAC handling, deadlock-free concurrency, graceful `SIGTERM`/`SIGINT` shutdown, and Docker / Docker Compose support.
+- **Modernization (.NET 10, SSH & Docker):** Migrated from Mono / `Mono.Data.Sqlite` to **.NET 10** and `Microsoft.Data.Sqlite`, with salted PBKDF2 password hashing, RFC 854 Telnet IAC handling, multi-byte ANSI CSI/SS3 escape-sequence filtering (arrow/function keys), built-in **SSH access** on a second port (via `FxSsh` with persisted host keys), deadlock-free concurrency, graceful `SIGTERM`/`SIGINT` shutdown, and Docker / Docker Compose support.
 
 ---
 
 ## Features & Classic Mechanics
 
-- **Authentic Telnet terminal behavior:** Negotiates binary/server-echo mode so incoming chat lines cleanly backspace over your active input buffer, print the new message, and redraw what you were typing without garbling your prompt.
+- **Dual Telnet & SSH access:** Connect via classic Telnet (port `9000`) or SSH (port `2222`) using any username (`ssh alice@localhost -p 2222`). Both transports share the exact same chat server, rooms, whispers, user list, and SQLite database.
+- **Authentic terminal behavior:** Negotiates binary/server-echo mode over Telnet (and raw PTY mode over SSH) so incoming chat lines cleanly backspace over your active input buffer, print the new message, and redraw what you were typing without garbling your prompt. Multi-byte ANSI escape sequences (arrow keys, Home/End, Delete, F1–F12) are filtered cleanly.
 - **Numbered user slots (`1`–`999`):** Every connected user receives a slot number for quick whispering (`!<no> <msg>`) and `<no>[TAB]` username completion.
 - **Channels & Operators:** Registered users can create named channels (`.cr`), protect them with passwords (`.p` / `.un`), invite users (`.in`), drop users back to the Lobby (`.dc`), and pass operator status (`.cm`). If a Channel OP leaves, OP status automatically transfers to another user in the channel.
 - **Private whispers & ANSI colors:** Customizable speech/whisper verbs (`.ns` / `.nw`) and 16-color ANSI highlight themes (`.ac` / `.cw` / `.co`).
@@ -44,18 +45,20 @@ In the late 1980s and early 1990s — before the public Internet became widespre
 # Build
 dotnet build
 
-# Run on default port 9000
+# Run on default ports (Telnet 9000, SSH 2222)
 dotnet run
 
-# Run on a custom port (e.g. 9001)
-dotnet run -- 9001
+# Run on custom ports (Telnet 9001, SSH 2223; pass 0 to disable SSH)
+dotnet run -- 9001 2223
 ```
 
 ### Configuration (Environment Variables)
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CHAT_PORT` | `9000` | TCP listening port (overridden if a port is passed as the first CLI argument) |
+| `CHAT_PORT` | `9000` | Telnet TCP listening port (overridden by 1st CLI argument) |
+| `CHAT_SSH_PORT` | `2222` | SSH TCP listening port (overridden by 2nd CLI argument; set to `0` or `off` to disable SSH) |
 | `CHAT_DB_PATH` | `chat.db` | Path to the SQLite database file (parent directories are created automatically) |
+| `CHAT_SSH_KEY_DIR` | Directory of `CHAT_DB_PATH` (or `.`) | Directory where auto-generated `ssh_host_ecdsa_key.pem` and `ssh_host_rsa_key.pem` host keys are persisted |
 
 ---
 
@@ -63,14 +66,14 @@ dotnet run -- 9001
 
 ### Docker Compose (Recommended)
 
-By default, [docker-compose.yml](docker-compose.yml) mounts a named Docker volume (`nccchat_data`) at `/data` so your SQLite database (`/data/chat.db`) persists across restarts and image rebuilds:
+By default, [docker-compose.yml](docker-compose.yml) mounts a named Docker volume (`nccchat_data`) at `/data` so both your SQLite database (`/data/chat.db`) and your generated SSH host keys (`/data/ssh_host_*_key.pem`) persist across restarts and image rebuilds:
 
 ```bash
-# Build and start in the background on port 9000
+# Build and start in the background (Telnet: 9000, SSH: 2222)
 docker compose up -d --build
 
-# Or expose on a custom host port
-CHAT_PORT=9001 docker compose up -d --build
+# Or expose on custom host ports
+CHAT_PORT=9001 CHAT_SSH_PORT=2223 docker compose up -d --build
 
 # View logs
 docker compose logs -f
@@ -80,8 +83,8 @@ docker compose down
 ```
 
 #### Database Persistence Options
-- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml`. Data survives `docker compose down` (use `docker compose down -v` to delete the volume).
-- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` to store `chat.db` directly in a local `./data` directory.
+- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml`. Both `chat.db` and SSH host keys survive `docker compose down` (use `docker compose down -v` to delete the volume).
+- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` to store `chat.db` and SSH host keys directly in a local `./data` directory.
 - **Ephemeral (no persistence):** Remove or comment out the `volumes:` section in `docker-compose.yml`.
 
 ### Standalone Docker CLI
@@ -90,21 +93,25 @@ docker compose down
 # Build image
 docker build -t nccchat:latest .
 
-# Run with persistent named volume
-docker run -d --name nccchat -p 9000:9000 -v nccchat_data:/data nccchat:latest
+# Run with persistent named volume (Telnet on 9000, SSH on 2222)
+docker run -d --name nccchat --restart always -p 9000:9000 -p 2222:2222 -v nccchat_data:/data nccchat:latest
 
 # Or run without persistence
-docker run -d --name nccchat -p 9000:9000 nccchat:latest
+docker run -d --name nccchat -p 9000:9000 -p 2222:2222 nccchat:latest
 ```
 
 ---
 
 ## Connecting to the Chat
 
-Connect with any standard Telnet client (e.g., `telnet`, PuTTY in Telnet mode, SyncTERM, or NetTerm):
-
+**Via Telnet** (e.g., `telnet`, PuTTY in Telnet mode, SyncTERM, or NetTerm):
 ```bash
 telnet localhost 9000
+```
+
+**Via SSH** (accepts any username; no SSH password required — use `.re` / `.li` inside chat for registered accounts):
+```bash
+ssh alice@localhost -p 2222
 ```
 
 > **Note:** When running in Docker behind a NAT bridge, multiple connections from the same host machine may appear from the same Docker gateway IP and trigger the server's one-connection-per-IP limit. Connections from distinct client IPs work normally.

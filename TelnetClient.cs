@@ -1,12 +1,9 @@
 using System;
 using System.Globalization;
-using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using Timer = System.Timers.Timer;
 
 namespace chat
@@ -52,19 +49,27 @@ namespace chat
 			SubnegotiationIac
 		}
 
-		private const int BUFFERLEN = 4096;
+		private enum EscapeParseState
+		{
+			Normal,
+			EscReceived,
+			Csi,
+			Ss3,
+			Osc,
+			OscEsc
+		}
+
 		private const int LINEBUFFERLEN = 255;
 
 		private readonly object ioLock = new object();
-		private readonly byte[] inputBuffer = new byte[BUFFERLEN];
-		private readonly TcpClient tcpClient;
+		private readonly IClientTransport transport;
 		private readonly Server sv;
 		private readonly StringBuilder lineBuffer = new StringBuilder();
-		private readonly string remoteIp;
+		private readonly string preselectedUsername;
 
-		private NetworkStream ns;
 		private Timer greetingTimer;
 		private TelnetParseState telnetParseState = TelnetParseState.Data;
+		private EscapeParseState escapeParseState = EscapeParseState.Normal;
 		private int disconnected = 0;
 
 		public string username;
@@ -85,6 +90,7 @@ namespace chat
 
 		public bool HasIp(string ip)
 		{
+			string remoteIp = this.transport?.RemoteIp;
 			return !string.IsNullOrEmpty(remoteIp) && string.Equals(ip, remoteIp, StringComparison.Ordinal);
 		}
 
@@ -93,80 +99,118 @@ namespace chat
 			Interlocked.Exchange(ref disconnected, 1);
 
 			Timer timerToDispose;
-			NetworkStream streamToClose;
 			lock (ioLock)
 			{
 				timerToDispose = this.greetingTimer;
 				this.greetingTimer = null;
-				streamToClose = this.ns;
-				this.ns = null;
 			}
 
 			try { timerToDispose?.Stop(); } catch { }
 			try { timerToDispose?.Dispose(); } catch { }
-			try { streamToClose?.Close(); } catch { }
-			try { this.tcpClient?.Close(); } catch { }
+			try { this.transport?.Close(); } catch { }
 		}
 
 		public TelnetClient(TcpClient tcpClient, Server sv, int slotNumber)
+			: this(new TelnetTransport(tcpClient), sv, slotNumber, preselectedUsername: null)
 		{
-			this.tcpClient = tcpClient;
-			this.sv = sv;
-			this.clientState = ClientStates.SENDGREETING;
+		}
+
+		public TelnetClient(IClientTransport transport, Server sv, int slotNumber, string preselectedUsername = null)
+		{
+			this.transport = transport ?? throw new ArgumentNullException(nameof(transport));
+			this.sv = sv ?? throw new ArgumentNullException(nameof(sv));
+			this.clientState = transport.RequiresTelnetNegotiation ? ClientStates.SENDGREETING : ClientStates.USERNAME;
 			this.slotNumber = slotNumber;
+			this.preselectedUsername = preselectedUsername;
 			this.chatCommands = new ChatCommands();
 			this.userPrefs = new UserPrefs();
-
-			try
-			{
-				if (tcpClient?.Client?.RemoteEndPoint is IPEndPoint endPoint)
-				{
-					this.remoteIp = endPoint.Address.ToString();
-				}
-			}
-			catch
-			{
-				this.remoteIp = null;
-			}
 		}
 
 		public void Run()
 		{
-			// Request binary + server echo + linemode negotiation from telnet clients
-			byte[] init =
-			{
-				(byte)IAC.IAC, (byte)IAC.DO, (byte)IAC.BINARY,
-				(byte)IAC.IAC, (byte)IAC.WILL, (byte)IAC.ECHO,
-				(byte)IAC.IAC, (byte)IAC.DO, (byte)IAC.LINE_MODE
-			};
-
 			try
 			{
-				NetworkStream stream = this.tcpClient.GetStream();
-				lock (ioLock)
+				if (this.transport.RequiresTelnetNegotiation)
 				{
-					if (disconnected != 0)
+					lock (ioLock)
 					{
-						return;
+						if (Volatile.Read(ref disconnected) != 0)
+						{
+							return;
+						}
+
+						Timer ti = new Timer(2000)
+						{
+							AutoReset = false
+						};
+						ti.Elapsed += (_, _) => OnTimerEvent();
+						this.greetingTimer = ti;
+						ti.Start();
 					}
-					this.ns = stream;
-					this.ns.Write(init, 0, init.Length);
 
-					Timer ti = new Timer(2000)
-					{
-						AutoReset = false
-					};
-					ti.Elapsed += (_, _) => OnTimerEvent();
-					this.greetingTimer = ti;
-					ti.Start();
+					this.transport.Start(ProcessIncomingBytes, UnexpectedLogout);
 				}
-
-				_ = ReadLoopAsync();
+				else
+				{
+					// SSH and other pre-negotiated raw PTY transports:
+					// send banner & claim preselected username before delivering buffered keystrokes
+					SendWelcomeAndHandlePreselectedUsername();
+					this.transport.Start(ProcessIncomingBytes, UnexpectedLogout);
+				}
 			}
 			catch (Exception)
 			{
 				this.UnexpectedLogout();
 			}
+		}
+
+		private void SendWelcomeAndHandlePreselectedUsername()
+		{
+			if (!string.IsNullOrWhiteSpace(this.preselectedUsername))
+			{
+				string candidate = this.preselectedUsername.Trim();
+				SendWelcomeBanner(promptForUsername: false);
+
+				if (IsValidUsername(candidate))
+				{
+					if (Server.TryClaimUsername(this, candidate))
+					{
+						this.SendToUser(string.Format("Welcome, {0}! You're all set. Enjoy your conversation.\r\n", this.username));
+						Server.SendAll(string.Format("+++ ({0}) {1} +++\r\n", this.slotNumber, this.username));
+						return;
+					}
+
+					this.SendToUser(string.Format("Username '{0}' already exists.\r\n", candidate));
+				}
+				else
+				{
+					this.SendToUser("SSH username must be 3-20 printable ASCII characters without spaces.\r\n");
+				}
+
+				this.SendToUser("Please enter your username: ");
+			}
+			else
+			{
+				SendWelcomeBanner(promptForUsername: true);
+			}
+		}
+
+		private static bool IsValidUsername(string candidate)
+		{
+			if (string.IsNullOrEmpty(candidate) || candidate.Length < 3 || candidate.Length > 20)
+			{
+				return false;
+			}
+
+			foreach (char c in candidate)
+			{
+				if (c <= 32 || c >= 127)
+				{
+					return false;
+				}
+			}
+
+			return true;
 		}
 
 		private void OnTimerEvent()
@@ -181,7 +225,7 @@ namespace chat
 
 			lock (ioLock)
 			{
-				if (disconnected == 0 && this.clientState == ClientStates.SENDGREETING)
+				if (Volatile.Read(ref disconnected) == 0 && this.clientState == ClientStates.SENDGREETING)
 				{
 					this.clientState = ClientStates.USERNAME;
 					shouldSendWelcome = true;
@@ -199,11 +243,11 @@ namespace chat
 				{
 					SendToUser("Warning: Your telnet did not respond to my configuration requests and may not behave properly.\r\n");
 				}
-				WelcomeMessage();
+				SendWelcomeBanner(promptForUsername: true);
 			}
 		}
 
-		private void WelcomeMessage()
+		private void SendWelcomeBanner(bool promptForUsername)
 		{
 			string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.5.0.0";
 			StringBuilder sb = new StringBuilder();
@@ -216,58 +260,35 @@ namespace chat
 			sb.Append("    extended by Markus Feilen\r\n");
 			sb.Append("    (C) 2012\r\n");
 			sb.Append("    Thanx mono-guys\r\n\r\n");
-			sb.Append("Please enter your username: ");
+			if (promptForUsername)
+			{
+				sb.Append("Please enter your username: ");
+			}
 			this.SendToUser(sb.ToString());
-		}
-
-		private async Task ReadLoopAsync()
-		{
-			try
-			{
-				while (disconnected == 0)
-				{
-					NetworkStream stream;
-					lock (ioLock)
-					{
-						stream = this.ns;
-					}
-
-					if (stream == null)
-					{
-						break;
-					}
-
-					int bytesRead = await stream.ReadAsync(inputBuffer, 0, BUFFERLEN).ConfigureAwait(false);
-					if (bytesRead < 1)
-					{
-						break;
-					}
-
-					ProcessIncomingBytes(inputBuffer, bytesRead);
-				}
-			}
-			catch (ObjectDisposedException)
-			{
-				Console.WriteLine("User exited");
-			}
-			catch (IOException)
-			{
-				Console.WriteLine("User disconnected");
-			}
-			catch (Exception ex)
-			{
-				Console.WriteLine("Client read error: " + ex.Message);
-			}
-			finally
-			{
-				this.UnexpectedLogout();
-			}
 		}
 
 		private void ProcessIncomingBytes(byte[] buffer, int count)
 		{
+			if (!this.transport.RequiresTelnetNegotiation)
+			{
+				for (int i = 0; i < count; i++)
+				{
+					if (Volatile.Read(ref disconnected) != 0)
+					{
+						break;
+					}
+					ProcessChar((char)buffer[i]);
+				}
+				return;
+			}
+
 			for (int i = 0; i < count; i++)
 			{
+				if (Volatile.Read(ref disconnected) != 0)
+				{
+					break;
+				}
+
 				byte b = buffer[i];
 
 				switch (telnetParseState)
@@ -347,9 +368,104 @@ namespace chat
 			}
 		}
 
+		// Filters multi-byte ANSI CSI (\x1b[...), SS3 (\x1bO...), and OSC (\x1b]...) sequences
+		// (e.g. arrow keys \x1b[A, Home/End, Delete \x1b[3~, F1-F12) so they never leak into input.
+		private bool FilterAnsiEscapeSequence(char chr)
+		{
+			switch (escapeParseState)
+			{
+				case EscapeParseState.Normal:
+					if (chr == '\x1b')
+					{
+						escapeParseState = EscapeParseState.EscReceived;
+						return true;
+					}
+					return false;
+
+				case EscapeParseState.EscReceived:
+					if (chr == '[')
+					{
+						escapeParseState = EscapeParseState.Csi;
+						return true;
+					}
+					if (chr == 'O')
+					{
+						escapeParseState = EscapeParseState.Ss3;
+						return true;
+					}
+					if (chr == ']')
+					{
+						escapeParseState = EscapeParseState.Osc;
+						return true;
+					}
+					if (chr == '\x1b')
+					{
+						// Repeated ESC: stay in EscReceived
+						return true;
+					}
+					// Bare ESC followed by a regular character: exit escape state and process chr normally
+					escapeParseState = EscapeParseState.Normal;
+					return false;
+
+				case EscapeParseState.Csi:
+					// Parameter bytes (0x30-0x3F) and intermediate bytes (0x20-0x2F)
+					if (chr >= 0x20 && chr <= 0x3F)
+					{
+						return true;
+					}
+					// Final byte (0x40-0x7E) terminates CSI sequence
+					if (chr >= 0x40 && chr <= 0x7E)
+					{
+						escapeParseState = EscapeParseState.Normal;
+						return true;
+					}
+					// Control/unexpected byte interrupts CSI: reset and allow normal handling
+					escapeParseState = EscapeParseState.Normal;
+					return false;
+
+				case EscapeParseState.Ss3:
+					// SS3 sequences have a single final byte (e.g. \x1bOP .. \x1bOS, \x1bOA .. \x1bOD)
+					escapeParseState = EscapeParseState.Normal;
+					return true;
+
+				case EscapeParseState.Osc:
+					if (chr == '\x07') // BEL terminates OSC
+					{
+						escapeParseState = EscapeParseState.Normal;
+						return true;
+					}
+					if (chr == '\x1b')
+					{
+						escapeParseState = EscapeParseState.OscEsc;
+						return true;
+					}
+					return true;
+
+				case EscapeParseState.OscEsc:
+					escapeParseState = EscapeParseState.Normal;
+					return true;
+
+				default:
+					escapeParseState = EscapeParseState.Normal;
+					return false;
+			}
+		}
+
 		// Process every key stroke
 		private void ProcessChar(char chr)
 		{
+			if (FilterAnsiEscapeSequence(chr))
+			{
+				return;
+			}
+
+			// Handle Ctrl+C (0x03) or Ctrl+D (0x04 on empty line) for clean exit in raw SSH/Telnet sessions
+			if (chr == 3 || (chr == 4 && IsLineBufferEmpty()))
+			{
+				GracefulExit();
+				return;
+			}
+
 			// <slotNumber>[TAB] replaces the typed user number with "<username>: "
 			if (this.clientState == ClientStates.TEXT && chr == 9)
 			{
@@ -490,6 +606,40 @@ namespace chat
 			}
 		}
 
+		private bool IsLineBufferEmpty()
+		{
+			lock (ioLock)
+			{
+				return lineBuffer.Length == 0;
+			}
+		}
+
+		private void GracefulExit()
+		{
+			if (Interlocked.Exchange(ref disconnected, 1) != 0)
+			{
+				return;
+			}
+
+			bool wasInChat = this.clientState == ClientStates.TEXT;
+			if (wasInChat)
+			{
+				lock (ioLock)
+				{
+					TryWriteStringLocked("\r\nGood Bye\r\n");
+				}
+			}
+
+			Server.RemoveMe(this, out TelnetClient promotedOp);
+			this.Disconnect();
+
+			if (wasInChat)
+			{
+				Server.SendAll(string.Format("--- ({0}) {1} --- (normal exit)\r\n", this.slotNumber, this.username));
+			}
+			Server.NotifyPromotedOp(promotedOp);
+		}
+
 		private static bool IsAllDigits(StringBuilder sb)
 		{
 			for (int i = 0; i < sb.Length; i++)
@@ -542,7 +692,7 @@ namespace chat
 			bool failed;
 			lock (ioLock)
 			{
-				if (disconnected != 0 || ns == null)
+				if (Volatile.Read(ref disconnected) != 0)
 				{
 					return;
 				}
@@ -567,7 +717,7 @@ namespace chat
 
 			lock (ioLock)
 			{
-				if (disconnected != 0 || ns == null)
+				if (Volatile.Read(ref disconnected) != 0)
 				{
 					return;
 				}
@@ -655,48 +805,14 @@ namespace chat
 
 		private bool TryWriteCharLocked(char chr)
 		{
-			if (this.ns == null)
-			{
-				return false;
-			}
-
-			try
-			{
-				byte[] bytesToSend = Encoding.ASCII.GetBytes(chr.ToString());
-				this.ns.WriteByte(bytesToSend[0]);
-				return true;
-			}
-			catch (IOException)
-			{
-				return false;
-			}
-			catch (ObjectDisposedException)
-			{
-				return false;
-			}
+			byte[] bytesToSend = Encoding.ASCII.GetBytes(chr.ToString());
+			return this.transport.TryWriteByte(bytesToSend[0]);
 		}
 
 		private bool TryWriteStringLocked(string message)
 		{
-			if (this.ns == null)
-			{
-				return false;
-			}
-
-			try
-			{
-				byte[] bytesToSend = Encoding.ASCII.GetBytes(message);
-				this.ns.Write(bytesToSend, 0, bytesToSend.Length);
-				return true;
-			}
-			catch (IOException)
-			{
-				return false;
-			}
-			catch (ObjectDisposedException)
-			{
-				return false;
-			}
+			byte[] bytesToSend = Encoding.ASCII.GetBytes(message);
+			return this.transport.TryWrite(bytesToSend, 0, bytesToSend.Length);
 		}
 
 		public void SendToUser(string message)
@@ -704,7 +820,7 @@ namespace chat
 			bool failed;
 			lock (ioLock)
 			{
-				if (disconnected != 0 || ns == null)
+				if (Volatile.Read(ref disconnected) != 0)
 				{
 					return;
 				}
