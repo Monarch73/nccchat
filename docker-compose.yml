@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: nccchat:latest
+    image: monarch75/nccchat:latest
     container_name: nccchat
     restart: always
     ports:
@@ -15,12 +15,12 @@ services:
       CHAT_PORT: "9000"
       CHAT_SSH_PORT: "2222"
       CHAT_IRC_PORT: "6667"
-      CHAT_IRC_TLS_PORT: "${CHAT_IRC_TLS_PORT:-6697}"
+      CHAT_IRC_TLS_PORT: "6697"
       CHAT_DB_PATH: "/data/chat.db"
       CHAT_SSH_IDLE_TIMEOUT: "${CHAT_SSH_IDLE_TIMEOUT:-1800}"
       CHAT_IRC_IDLE_TIMEOUT: "${CHAT_IRC_IDLE_TIMEOUT:-0}"
     volumes:
-      # Persistent Docker-managed volume for chat.db and SSH host keys (default).
+      # Persistent Docker-managed volume for chat.db, SSH host keys, and IRC TLS certs (default).
       # To persist to a host directory instead, replace with:
       #   - ./data:/data
       # To run without persistence (ephemeral DB), remove or comment out this volumes block.

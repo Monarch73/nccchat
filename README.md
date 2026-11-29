@@ -102,16 +102,21 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
 
 ## Running with Docker
 
+Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.5.0`).
+
 ### Docker Compose (Recommended)
 
-By default, [docker-compose.yml](docker-compose.yml) mounts a named Docker volume (`nccchat_data`) at `/data` so both your SQLite database (`/data/chat.db`) and your generated SSH host keys (`/data/ssh_host_*_key.pem`) persist across restarts and image rebuilds:
+By default, [docker-compose.yml](docker-compose.yml) uses `monarch75/nccchat:latest` and mounts a named Docker volume (`nccchat_data`) at `/data` so your SQLite database (`/data/chat.db`), generated SSH host keys (`/data/ssh_host_*_key.pem`), and IRC TLS certificate (`/data/irc_tls_*.pem`) persist across restarts and updates:
 
 ```bash
-# Build and start in the background (Telnet: 9000, SSH: 2222)
+# Pull from Docker Hub and start in the background (Telnet: 9000, SSH: 2222, IRC: 6667, IRC TLS: 6697)
+docker compose up -d
+
+# Or build locally from source and start
 docker compose up -d --build
 
 # Or expose on custom host ports
-CHAT_PORT=9001 CHAT_SSH_PORT=2223 docker compose up -d --build
+CHAT_PORT=9001 CHAT_SSH_PORT=2223 CHAT_IRC_PORT=6668 CHAT_IRC_TLS_PORT=6698 docker compose up -d
 
 # View logs
 docker compose logs -f
@@ -121,21 +126,24 @@ docker compose down
 ```
 
 #### Database Persistence Options
-- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml`. Both `chat.db` and SSH host keys survive `docker compose down` (use `docker compose down -v` to delete the volume).
-- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` to store `chat.db` and SSH host keys directly in a local `./data` directory.
+- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml`. `chat.db`, SSH host keys, and IRC TLS certificates survive `docker compose down` (use `docker compose down -v` to delete the volume).
+- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` to store `chat.db`, SSH host keys, and IRC TLS certificates directly in a local `./data` directory.
 - **Ephemeral (no persistence):** Remove or comment out the `volumes:` section in `docker-compose.yml`.
 
 ### Standalone Docker CLI
 
 ```bash
-# Build image
-docker build -t nccchat:latest .
-
-# Run with persistent named volume (Telnet on 9000, SSH on 2222, IRC on 6667)
-docker run -d --name nccchat --restart always -p 9000:9000 -p 2222:2222 -p 6667:6667 -v nccchat_data:/data nccchat:latest
+# Run directly from Docker Hub with persistent named volume (Telnet: 9000, SSH: 2222, IRC: 6667, IRC TLS: 6697)
+docker run -d --name nccchat --restart always \
+  -p 9000:9000 -p 2222:2222 -p 6667:6667 -p 6697:6697 \
+  -v nccchat_data:/data \
+  monarch75/nccchat:latest
 
 # Or run without persistence
-docker run -d --name nccchat -p 9000:9000 -p 2222:2222 -p 6667:6667 nccchat:latest
+docker run -d --name nccchat -p 9000:9000 -p 2222:2222 -p 6667:6667 -p 6697:6697 monarch75/nccchat:latest
+
+# Or build locally
+docker build -t monarch75/nccchat:latest .
 ```
 
 ---
@@ -155,7 +163,7 @@ ssh alice@localhost -p 2222
 **Via IRC** (e.g., AdiIRC, mIRC, HexChat, Irssi, WeeChat):
 ```text
 Server: localhost
-Port:   6667
+Port:   6667 (plain) or +6697 (TLS)
 ```
 You are automatically joined to `#Lobby` and share channels, whispers (`/msg <nick>`), and accounts live with Telnet and SSH users:
 - **Register / Log in:** `/msg NickServ REGISTER <password>`, `/msg NickServ IDENTIFY <password>`, or supply your password as the IRC server password (`PASS`).
