@@ -54,13 +54,20 @@ dotnet run -- 9001 2223
 
 ### Configuration (`appsettings.json` & Environment Variables)
 
-SSH idle timeout and keepalive defaults live in [appsettings.json](appsettings.json) (environment variables take precedence over `appsettings.json`):
+SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (environment variables take precedence over `appsettings.json`):
 
 ```json
 {
   "Ssh": {
     "IdleTimeoutSeconds": 1800,
     "KeepaliveIntervalSeconds": 15
+  },
+  "Irc": {
+    "Port": 6667,
+    "ServerName": "nccchat.local",
+    "AutoJoinLobby": true,
+    "PingIntervalSeconds": 60,
+    "IdleTimeoutSeconds": 0
   }
 }
 ```
@@ -69,10 +76,15 @@ SSH idle timeout and keepalive defaults live in [appsettings.json](appsettings.j
 | --- | --- | --- |
 | `CHAT_PORT` | `9000` | Telnet TCP listening port (overridden by 1st CLI argument) |
 | `CHAT_SSH_PORT` | `2222` | SSH TCP listening port (overridden by 2nd CLI argument; set to `0` or `off` to disable SSH) |
+| `CHAT_IRC_PORT` | `6667` | IRC TCP listening port (overridden by 3rd CLI argument; set to `0` or `off` to disable IRC) |
 | `CHAT_DB_PATH` | `chat.db` | Path to the SQLite database file (parent directories are created automatically) |
 | `CHAT_SSH_KEY_DIR` | Directory of `CHAT_DB_PATH` (or `.`) | Directory where auto-generated `ssh_host_ecdsa_key.pem` and `ssh_host_rsa_key.pem` host keys are persisted |
 | `CHAT_SSH_IDLE_TIMEOUT` | `1800` (from `appsettings.json`) | SSH inactivity timeout in seconds before disconnecting an idle client; set to `0`, `off`, or `disabled` for no idle timeout (also supports `Ssh__IdleTimeoutSeconds`) |
 | `CHAT_SSH_KEEPALIVE_INTERVAL` | `15` (from `appsettings.json`) | Interval in seconds between SSH `keepalive@openssh.com` probes (min `5`, or `0`/`off` to disable; also supports `Ssh__KeepaliveIntervalSeconds`) |
+| `CHAT_IRC_SERVER_NAME` | `nccchat.local` | Server hostname reported in IRC numerics and `PONG` replies (also supports `Irc__ServerName`) |
+| `CHAT_IRC_AUTO_JOIN_LOBBY` | `true` | Automatically join newly registered IRC clients into `#Lobby` (also supports `Irc__AutoJoinLobby`) |
+| `CHAT_IRC_PING_INTERVAL` | `60` | Interval in seconds between server-side IRC `PING` keepalives (min `5`, or `0`/`off` to disable; also supports `Irc__PingIntervalSeconds`) |
+| `CHAT_IRC_IDLE_TIMEOUT` | `0` | IRC inactivity timeout in seconds (`0` / `off` = disabled; also supports `Irc__IdleTimeoutSeconds`) |
 
 ---
 
@@ -107,11 +119,11 @@ docker compose down
 # Build image
 docker build -t nccchat:latest .
 
-# Run with persistent named volume (Telnet on 9000, SSH on 2222)
-docker run -d --name nccchat --restart always -p 9000:9000 -p 2222:2222 -v nccchat_data:/data nccchat:latest
+# Run with persistent named volume (Telnet on 9000, SSH on 2222, IRC on 6667)
+docker run -d --name nccchat --restart always -p 9000:9000 -p 2222:2222 -p 6667:6667 -v nccchat_data:/data nccchat:latest
 
 # Or run without persistence
-docker run -d --name nccchat -p 9000:9000 -p 2222:2222 nccchat:latest
+docker run -d --name nccchat -p 9000:9000 -p 2222:2222 -p 6667:6667 nccchat:latest
 ```
 
 ---
@@ -127,6 +139,13 @@ telnet localhost 9000
 ```bash
 ssh alice@localhost -p 2222
 ```
+
+**Via IRC** (e.g., AdiIRC, mIRC, HexChat, Irssi, WeeChat):
+```text
+Server: localhost
+Port:   6667
+```
+You are automatically joined to `#Lobby` (or can `/join #Lobby`) and share messages and private `/msg <nick>` whispers live with Telnet and SSH users.
 
 > **Note:** When running in Docker behind a NAT bridge, multiple connections from the same host machine may appear from the same Docker gateway IP and trigger the server's one-connection-per-IP limit. Connections from distinct client IPs work normally.
 

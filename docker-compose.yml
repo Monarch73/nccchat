@@ -9,11 +9,14 @@ services:
     ports:
       - "${CHAT_PORT:-9000}:9000"
       - "${CHAT_SSH_PORT:-2222}:2222"
+      - "${CHAT_IRC_PORT:-6667}:6667"
     environment:
       CHAT_PORT: "9000"
       CHAT_SSH_PORT: "2222"
+      CHAT_IRC_PORT: "6667"
       CHAT_DB_PATH: "/data/chat.db"
       CHAT_SSH_IDLE_TIMEOUT: "${CHAT_SSH_IDLE_TIMEOUT:-1800}"
+      CHAT_IRC_IDLE_TIMEOUT: "${CHAT_IRC_IDLE_TIMEOUT:-0}"
     volumes:
       # Persistent Docker-managed volume for chat.db and SSH host keys (default).
       # To persist to a host directory instead, replace with:

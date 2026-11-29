@@ -16,6 +16,7 @@ namespace chat
 			int sshPort = ResolvePort(args.Length > 1 ? args[1] : null, "CHAT_SSH_PORT", defaultPort: 2222, allowZeroToDisable: true);
 
 			SshSettings sshSettings = AppConfig.LoadSshSettings();
+			IrcSettings ircSettings = AppConfig.LoadIrcSettings(args.Length > 2 ? args[2] : null);
 
 			Console.WriteLine("Telnet port used: " + port);
 			Console.WriteLine("SSH port used: " + (sshPort > 0 ? sshPort.ToString() : "disabled"));
@@ -23,6 +24,13 @@ namespace chat
 			{
 				Console.WriteLine("SSH idle timeout: " + (sshSettings.IdleTimeout > TimeSpan.Zero ? ((int)sshSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
 				Console.WriteLine("SSH keepalive interval: " + (sshSettings.KeepaliveInterval > TimeSpan.Zero ? ((int)sshSettings.KeepaliveInterval.TotalSeconds) + "s" : "disabled"));
+			}
+			Console.WriteLine("IRC port used: " + (ircSettings.Port > 0 ? ircSettings.Port.ToString() : "disabled"));
+			if (ircSettings.Port > 0)
+			{
+				Console.WriteLine("IRC server name: " + ircSettings.ServerName);
+				Console.WriteLine("IRC ping interval: " + (ircSettings.PingInterval > TimeSpan.Zero ? ((int)ircSettings.PingInterval.TotalSeconds) + "s" : "disabled"));
+				Console.WriteLine("IRC idle timeout: " + (ircSettings.IdleTimeout > TimeSpan.Zero ? ((int)ircSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
 			}
 
 			byte[] rejectMessage = Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
@@ -43,6 +51,13 @@ namespace chat
 				sshServer.Start();
 			}
 
+			IrcChatServer ircServer = null;
+			if (ircSettings.Port > 0)
+			{
+				ircServer = new IrcChatServer(sv, ircSettings);
+				ircServer.Start();
+			}
+
 			int running = 1;
 			void RequestShutdown()
 			{
@@ -51,6 +66,7 @@ namespace chat
 					Console.WriteLine("\nShutting down chat server...");
 					try { tcpServer.Stop(); } catch { }
 					try { sshServer?.Stop(); } catch { }
+					try { ircServer?.Stop(); } catch { }
 				}
 			}
 
@@ -135,6 +151,7 @@ namespace chat
 			}
 			finally
 			{
+				ircServer?.Dispose();
 				sshServer?.Dispose();
 				sv.Stop();
 				try { tcpServer.Stop(); } catch { }
