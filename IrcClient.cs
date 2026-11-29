@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -244,43 +245,55 @@ namespace chat
 			switch (msg.Command)
 			{
 				case "JOIN":
-					HandleJoin(msg);
+					this.chatServer.EnqueueAction(() => HandleJoin(msg));
 					break;
 
 				case "PART":
-					HandlePart(msg);
+					this.chatServer.EnqueueAction(() => HandlePart(msg));
 					break;
 
 				case "PRIVMSG":
-					HandlePrivMsgOrNotice(msg, isNotice: false);
+					this.chatServer.EnqueueAction(() => HandlePrivMsgOrNotice(msg, isNotice: false));
 					break;
 
 				case "NOTICE":
-					HandlePrivMsgOrNotice(msg, isNotice: true);
+					this.chatServer.EnqueueAction(() => HandlePrivMsgOrNotice(msg, isNotice: true));
 					break;
 
 				case "NAMES":
-					HandleNames(msg);
+					this.chatServer.EnqueueAction(() => HandleNames(msg));
 					break;
 
 				case "LIST":
-					HandleList();
+					this.chatServer.EnqueueAction(HandleList);
 					break;
 
 				case "WHO":
-					HandleWho(msg);
+					this.chatServer.EnqueueAction(() => HandleWho(msg));
 					break;
 
 				case "WHOIS":
-					HandleWhois(msg);
+					this.chatServer.EnqueueAction(() => HandleWhois(msg));
 					break;
 
 				case "TOPIC":
-					HandleTopic(msg);
+					this.chatServer.EnqueueAction(() => HandleTopic(msg));
 					break;
 
 				case "MODE":
-					HandleMode(msg);
+					this.chatServer.EnqueueAction(() => HandleMode(msg));
+					break;
+
+				case "KICK":
+					this.chatServer.EnqueueAction(() => HandleKick(msg));
+					break;
+
+				case "INVITE":
+					this.chatServer.EnqueueAction(() => HandleInvite(msg));
+					break;
+
+				case "KILL":
+					this.chatServer.EnqueueAction(() => HandleKill(msg));
 					break;
 
 				case "ISON":
@@ -461,11 +474,13 @@ namespace chat
 			}
 
 			Timer regTimerToDispose;
+			string passToVerify;
 			lock (stateLock)
 			{
 				regTimerToDispose = this.registrationTimer;
 				this.registrationTimer = null;
-				this.pendingPassword = null; // Phase 3 will wire PASS into AccountService/UserDB
+				passToVerify = this.pendingPassword;
+				this.pendingPassword = null;
 				this.inIrcChannel = this.settings.AutoJoinLobby;
 				Volatile.Write(ref lastUserActivityTimestamp, Stopwatch.GetTimestamp());
 				StartActiveTimersLocked();
@@ -477,10 +492,26 @@ namespace chat
 
 			if (this.settings.AutoJoinLobby)
 			{
-				SendJoinChannelBurst(0, "Lobby");
+				SendJoinChannelBurst(0, "Lobby", hasPassword: false);
 			}
 
 			Server.BroadcastUserJoinedChat(this);
+
+			if (!string.IsNullOrEmpty(passToVerify))
+			{
+				if (!AccountService.TryLogin(
+					this,
+					passToVerify,
+					out _,
+					out string loginError,
+					onSuccessBeforeBroadcast: assignedRole =>
+					{
+						SendServiceNotice("NickServ", "Password accepted - logged in as " + assignedRole.ToString().ToUpperInvariant() + ".");
+					}))
+				{
+					SendServiceNotice("NickServ", string.Format("PASS login failed ({0}). Connected as GUEST; use /msg NickServ REGISTER <pw> or IDENTIFY <pw>.", loginError));
+				}
+			}
 		}
 
 		private void SendWelcomeBurst()
@@ -541,18 +572,44 @@ namespace chat
 		{
 			string nick = this.Username;
 			string server = this.settings.ServerName;
+			string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.5.0.0";
+
 			SendLine(IrcMessage.FormatWithTrailing(server, "375", "- " + server + " Message of the day -", nick));
-			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-           Conversation - utility (* C * H * A * T *)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-           Conversation - utility", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-             ******************", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-             * C * H * A * T *", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-             ******************", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", string.Format("-               V1.5 build:{0}", version), nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-", nick));
 			SendLine(IrcMessage.FormatWithTrailing(server, "372", string.Format("-   Connected via IRC as ({0}) {1}.", this.SlotNumber, this.Username), nick));
-			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-   You share #Lobby and whispers with Telnet & SSH users.", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-   You share #Lobby, custom channels, and whispers with Telnet & SSH users.", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-   NickServ commands (/msg NickServ <cmd>):", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     REGISTER <password>  - Register your nickname (min. 3 chars; 1st user = Admin)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     IDENTIFY <password>  - Log in to your registered account (or use server PASS)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     STATUS               - Show your slot number, role, and current channel", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     HELP                 - Show NickServ help", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-   ChatServ commands (/msg ChatServ <cmd>):", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     USERS                - List online users, slots, channels, and flags", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     ADMIN <username>     - Grant Admin permissions to a user (Admin only)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     DROP <nick|slot>     - Disconnect a user from the server (Admin only)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     HELP                 - Show ChatServ help", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-   IRC Channel commands:", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     /join #Room [pw]     - Create or switch to a channel (registered users)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     /part #Room          - Leave custom channel and return to #Lobby", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     /mode #Room +k <pw>  - Set channel password (-k to remove, +o <nick> for OP)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     /invite <nick> #Room - Invite a user (includes password if protected)", nick));
+			SendLine(IrcMessage.FormatWithTrailing(server, "372", "-     /kick #Room <nick>   - Drop a user back to #Lobby (Channel OP only)", nick));
 			SendLine(IrcMessage.FormatWithTrailing(server, "376", "End of /MOTD command.", nick));
 		}
 
-		private void SendJoinChannelBurst(int channelNumber, string channelName)
+		private void SendJoinChannelBurst(int channelNumber, string channelName, bool hasPassword = false)
 		{
 			string ircChan = IrcFormatting.ToIrcChannelName(channelName);
 			SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "JOIN", ircChan));
-			SendTopicReply(channelNumber, channelName, hasPassword: false);
+			SendTopicReply(channelNumber, channelName, hasPassword);
 			SendNamesForChannel(channelNumber, channelName);
 		}
 
@@ -607,6 +664,11 @@ namespace chat
 
 		private void HandleJoin(IrcMessage msg)
 		{
+			if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+			{
+				return;
+			}
+
 			string rawTargets = msg.GetParam(0);
 			if (string.IsNullOrWhiteSpace(rawTargets))
 			{
@@ -620,41 +682,186 @@ namespace chat
 				return;
 			}
 
-			// Single-channel model: take first requested channel
+			// Single-channel model: take first requested channel and optional key
 			string requestedChan = rawTargets.Split(',')[0].Trim();
-			if (requestedChan.Length < 2 || requestedChan[0] != '#')
+			string suppliedKey = msg.GetParam(1)?.Split(',')[0]?.Trim() ?? string.Empty;
+
+			if (!IrcFormatting.IsValidIrcChannelName(requestedChan))
 			{
-				SendNumeric(403, requestedChan, "No such channel");
+				SendNumeric(476, requestedChan, "Bad Channel Mask");
 				return;
 			}
 
 			string bareName = requestedChan.Substring(1);
 			if (string.Equals(bareName, "Lobby", StringComparison.OrdinalIgnoreCase))
 			{
-				bool alreadyInLobby;
+				if (this.Prefs.GetChannelNumber() == 0)
+				{
+					bool alreadyInLobby;
+					lock (stateLock)
+					{
+						alreadyInLobby = this.inIrcChannel;
+						this.inIrcChannel = true;
+					}
+
+					if (alreadyInLobby)
+					{
+						SendNamesForChannel(0, "Lobby");
+					}
+					else
+					{
+						SendJoinChannelBurst(0, "Lobby", hasPassword: false);
+					}
+					return;
+				}
+
+				if (!Server.TrySwitchChannel(
+					this,
+					0,
+					"",
+					out string lobbyName,
+					out int oldNo,
+					out string oldName,
+					out string err,
+					out ChannelOpPromotion? promotedOp))
+				{
+					SendNoticeFromServer(err.Trim());
+					return;
+				}
+
+				bool wasInOldChan;
 				lock (stateLock)
 				{
-					alreadyInLobby = this.inIrcChannel && this.Prefs.GetChannelNumber() == 0;
+					wasInOldChan = this.inIrcChannel;
 					this.inIrcChannel = true;
 				}
 
-				if (alreadyInLobby)
+				if (wasInOldChan)
 				{
-					SendNamesForChannel(0, "Lobby");
+					SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "PART", IrcFormatting.ToIrcChannelName(oldName)));
 				}
-				else
+				SendJoinChannelBurst(0, lobbyName, hasPassword: false);
+				Server.BroadcastUserSwitchedChannel(this, oldNo, oldName, 0, lobbyName);
+				Server.NotifyPromotedOp(promotedOp);
+				return;
+			}
+
+			// Custom channels require a registered account (matching Telnet/SSH .c and .cr rules)
+			if (this.Role == UserRole.Guest)
+			{
+				SendNumeric(481, "Please login or register first (/msg NickServ IDENTIFY <pw> or REGISTER <pw>).");
+				return;
+			}
+
+			// Existing channel -> switch into it
+			if (Server.TryFindChannelByName(bareName, out int existingChNo, out string canonicalName) && existingChNo > 0)
+			{
+				if (this.Prefs.GetChannelNumber() == existingChNo)
 				{
-					SendJoinChannelBurst(0, "Lobby");
+					bool alreadyJoined;
+					lock (stateLock)
+					{
+						alreadyJoined = this.inIrcChannel;
+						this.inIrcChannel = true;
+					}
+
+					if (alreadyJoined)
+					{
+						SendNamesForChannel(existingChNo, canonicalName);
+					}
+					else
+					{
+						SendJoinChannelBurst(existingChNo, canonicalName, hasPassword: IsChannelProtected(existingChNo));
+					}
+					return;
+				}
+
+				if (!Server.TrySwitchChannel(
+					this,
+					existingChNo,
+					suppliedKey,
+					out string targetName,
+					out int oldNo,
+					out string oldName,
+					out string switchError,
+					out ChannelOpPromotion? promotedOp))
+				{
+					string ircCanonical = IrcFormatting.ToIrcChannelName(canonicalName);
+					if (switchError != null && switchError.IndexOf("Password", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						SendNumeric(475, ircCanonical, "Cannot join channel (+k) - bad key");
+					}
+					else
+					{
+						SendNumeric(403, ircCanonical, (switchError ?? "Cannot join channel").Trim());
+					}
+					return;
+				}
+
+				bool wasInOldChan;
+				lock (stateLock)
+				{
+					wasInOldChan = this.inIrcChannel;
+					this.inIrcChannel = true;
+				}
+
+				if (wasInOldChan)
+				{
+					SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "PART", IrcFormatting.ToIrcChannelName(oldName)));
+				}
+				SendJoinChannelBurst(existingChNo, targetName, hasPassword: IsChannelProtected(existingChNo));
+				Server.BroadcastUserSwitchedChannel(this, oldNo, oldName, existingChNo, targetName);
+				Server.NotifyPromotedOp(promotedOp);
+				return;
+			}
+
+			// Non-existent channel -> create a new channel
+			if (!Server.TryCreateChannel(
+				this,
+				bareName,
+				out int newChNo,
+				out int prevNo,
+				out string prevName,
+				out bool noFreeSlot,
+				out bool nameExists,
+				out ChannelOpPromotion? promotedOldOp))
+			{
+				if (noFreeSlot)
+				{
+					SendNumeric(471, requestedChan, "No free channel slots available");
+				}
+				else if (nameExists)
+				{
+					SendNumeric(403, requestedChan, "Channel name already exists");
 				}
 				return;
 			}
 
-			// Custom channels will be implemented in Phase 3
-			SendNumeric(403, requestedChan, "Only #Lobby is available right now (custom channels coming in Phase 3)");
+			bool wasInPrevChan;
+			lock (stateLock)
+			{
+				wasInPrevChan = this.inIrcChannel;
+				this.inIrcChannel = true;
+			}
+
+			string newIrcChan = IrcFormatting.ToIrcChannelName(bareName);
+			if (wasInPrevChan)
+			{
+				SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "PART", IrcFormatting.ToIrcChannelName(prevName)));
+			}
+			SendJoinChannelBurst(newChNo, bareName, hasPassword: false);
+			SendLine(IrcMessage.Format(this.settings.ServerName, "MODE", newIrcChan, "+o", this.Username));
+			Server.BroadcastChannelCreated(this, prevNo, prevName, newChNo, bareName);
+			Server.NotifyPromotedOp(promotedOldOp);
 		}
 
 		private void HandlePart(IrcMessage msg)
 		{
+			if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+			{
+				return;
+			}
+
 			string rawTargets = msg.GetParam(0);
 			if (string.IsNullOrWhiteSpace(rawTargets))
 			{
@@ -663,26 +870,68 @@ namespace chat
 			}
 
 			string requestedChan = rawTargets.Split(',')[0].Trim();
-			string currentIrcChan = IrcFormatting.ToIrcChannelName(this.Prefs.GetChannelName());
+			int currentChNo = this.Prefs.GetChannelNumber();
+			string currentChName = this.Prefs.GetChannelName();
+			string currentIrcChan = IrcFormatting.ToIrcChannelName(currentChName);
 
-			bool wasInChannel;
+			bool isOnRequested;
 			lock (stateLock)
 			{
-				wasInChannel = this.inIrcChannel &&
-				               string.Equals(requestedChan, currentIrcChan, StringComparison.OrdinalIgnoreCase);
-				if (wasInChannel)
-				{
-					this.inIrcChannel = false;
-				}
+				isOnRequested = this.inIrcChannel &&
+				                string.Equals(requestedChan, currentIrcChan, StringComparison.OrdinalIgnoreCase);
 			}
 
-			if (!wasInChannel)
+			if (!isOnRequested)
 			{
 				SendNumeric(442, requestedChan, "You're not on that channel");
 				return;
 			}
 
 			string partReason = msg.GetParam(1);
+
+			// Leaving a custom channel returns the user to #Lobby (matching nccchat's single-channel model)
+			if (currentChNo != 0)
+			{
+				if (!Server.TrySwitchChannel(
+					this,
+					0,
+					"",
+					out string lobbyName,
+					out int oldNo,
+					out string oldName,
+					out string err,
+					out ChannelOpPromotion? promotedOp))
+				{
+					SendNoticeFromServer((err ?? "Unable to leave channel").Trim());
+					return;
+				}
+
+				if (string.IsNullOrEmpty(partReason))
+				{
+					SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "PART", currentIrcChan));
+				}
+				else
+				{
+					SendLine(IrcMessage.FormatWithTrailing(IrcFormatting.FormatHostmask(this), "PART", partReason, currentIrcChan));
+				}
+
+				lock (stateLock)
+				{
+					this.inIrcChannel = true;
+				}
+
+				SendJoinChannelBurst(0, lobbyName, hasPassword: false);
+				Server.BroadcastUserSwitchedChannel(this, oldNo, oldName, 0, lobbyName);
+				Server.NotifyPromotedOp(promotedOp);
+				return;
+			}
+
+			// Leaving #Lobby detaches the IRC window until re-JOIN or QUIT
+			lock (stateLock)
+			{
+				this.inIrcChannel = false;
+			}
+
 			if (string.IsNullOrEmpty(partReason))
 			{
 				SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(this), "PART", currentIrcChan));
@@ -743,8 +992,7 @@ namespace chat
 					string cleanAction = IrcFormatting.StripIrcFormattingForTerminal(actionBody).Trim();
 					if (cleanAction.Length > 0)
 					{
-						this.chatServer.EnqueueAction(() =>
-							Server.BroadcastChannelMessage(this, chNo, chName, "", cleanAction, isAction: true));
+						Server.BroadcastChannelMessage(this, chNo, chName, "", cleanAction, isAction: true);
 					}
 					return;
 				}
@@ -757,27 +1005,31 @@ namespace chat
 				string cleanMessage = IrcFormatting.StripIrcFormattingForTerminal(text);
 				if (cleanMessage.Length > 0)
 				{
-					string verb = this.Prefs.GetSayText();
-					this.chatServer.EnqueueAction(() =>
-						Server.BroadcastChannelMessage(this, chNo, chName, verb, cleanMessage, isAction: false));
+					Server.BroadcastChannelMessage(this, chNo, chName, this.Prefs.GetSayText(), cleanMessage, isAction: false);
+				}
+				return;
+			}
+
+			// Virtual services (NickServ / ChatServ)
+			if (string.Equals(target, "NickServ", StringComparison.OrdinalIgnoreCase))
+			{
+				if (!isNotice)
+				{
+					HandleNickServ(text);
+				}
+				return;
+			}
+
+			if (string.Equals(target, "ChatServ", StringComparison.OrdinalIgnoreCase))
+			{
+				if (!isNotice)
+				{
+					HandleChatServ(text);
 				}
 				return;
 			}
 
 			// Direct private message / whisper to a user
-			if (Server.IsReservedUsername(target))
-			{
-				if (!isNotice)
-				{
-					SendLine(IrcMessage.FormatWithTrailing(
-						target + "!service@" + IrcFormatting.VirtualHost,
-						"NOTICE",
-						"Service commands (REGISTER/IDENTIFY/USERS) are coming in Phase 3.",
-						this.Username));
-				}
-				return;
-			}
-
 			IChatClient targetClient = Server.GetClientByName(target);
 			if (targetClient == null || !targetClient.IsActive)
 			{
@@ -813,9 +1065,177 @@ namespace chat
 
 			if (whisperText.Length > 0)
 			{
-				string verb = this.Prefs.GetWhisperText();
-				this.chatServer.EnqueueAction(() =>
-					Server.SendWhisper(this, targetClient, verb, whisperText));
+				Server.SendWhisper(this, targetClient, this.Prefs.GetWhisperText(), whisperText);
+			}
+		}
+
+		private void HandleNickServ(string rawCommand)
+		{
+			string trimmed = (rawCommand ?? string.Empty).Trim();
+			if (trimmed.Length == 0)
+			{
+				SendNickServHelp();
+				return;
+			}
+
+			int spaceIdx = trimmed.IndexOf(' ');
+			string cmd = (spaceIdx < 0 ? trimmed : trimmed.Substring(0, spaceIdx)).ToUpperInvariant();
+			string arg = spaceIdx < 0 ? string.Empty : trimmed.Substring(spaceIdx + 1).Trim();
+
+			switch (cmd)
+			{
+				case "IDENTIFY":
+				case "LOGIN":
+					if (!AccountService.TryLogin(
+						this,
+						arg,
+						out _,
+						out string loginError,
+						onSuccessBeforeBroadcast: assignedRole =>
+						{
+							SendServiceNotice("NickServ", "Logged in as " + assignedRole.ToString().ToUpperInvariant() + ".");
+						}))
+					{
+						SendServiceNotice("NickServ", loginError);
+					}
+					break;
+
+				case "REGISTER":
+					if (!AccountService.TryRegister(
+						this,
+						arg,
+						out _,
+						out string regError,
+						onSuccessBeforeBroadcast: grantedAdmin =>
+						{
+							if (grantedAdmin)
+							{
+								SendServiceNotice("NickServ", "User created. Granting ADMIN permissions (first registered user).");
+							}
+							else
+							{
+								SendServiceNotice("NickServ", "User created. Granting USER permissions.");
+							}
+						}))
+					{
+						SendServiceNotice("NickServ", regError);
+					}
+					break;
+
+				case "STATUS":
+				case "INFO":
+					SendServiceNotice("NickServ", string.Format(
+						"Nick: {0} | Slot: {1} | Role: {2} | Channel: ({3}) {4}{5}",
+						this.Username,
+						this.SlotNumber,
+						this.Role.ToString().ToUpperInvariant(),
+						this.Prefs.GetChannelNumber(),
+						this.Prefs.GetChannelName(),
+						this.Prefs.IsChannelOP() ? " [OP]" : ""));
+					break;
+
+				default:
+					SendNickServHelp();
+					break;
+			}
+		}
+
+		private void SendNickServHelp()
+		{
+			SendServiceNotice("NickServ", "NickServ commands:");
+			SendServiceNotice("NickServ", "  IDENTIFY <password>  - Log in to your registered account");
+			SendServiceNotice("NickServ", "  REGISTER <password>  - Register your current nickname (min. 3 chars)");
+			SendServiceNotice("NickServ", "  STATUS               - Show your slot, role, and current channel");
+		}
+
+		private void HandleChatServ(string rawCommand)
+		{
+			string trimmed = (rawCommand ?? string.Empty).Trim();
+			if (trimmed.Length == 0)
+			{
+				SendChatServHelp();
+				return;
+			}
+
+			int spaceIdx = trimmed.IndexOf(' ');
+			string cmd = (spaceIdx < 0 ? trimmed : trimmed.Substring(0, spaceIdx)).ToUpperInvariant();
+			string arg = spaceIdx < 0 ? string.Empty : trimmed.Substring(spaceIdx + 1).Trim();
+
+			switch (cmd)
+			{
+				case "USERS":
+				case "WHO":
+				case "LIST":
+					List<IChatClient> clients = Server.GetClientSnapshot();
+					clients.Sort((a, b) => a.SlotNumber.CompareTo(b.SlotNumber));
+					SendServiceNotice("ChatServ", "Online users (Slot | Nick | Channel | Flags):");
+					foreach (IChatClient client in clients)
+					{
+						if (!client.IsActive)
+						{
+							continue;
+						}
+						string flags = client.Role.ToString().ToUpperInvariant().Substring(0, 1) + client.Prefs.GetUserFlags().Trim();
+						SendServiceNotice("ChatServ", string.Format(
+							"  ({0}) {1} | ({2}) {3} | {4}",
+							client.SlotNumber,
+							client.Username,
+							client.Prefs.GetChannelNumber(),
+							client.Prefs.GetChannelName(),
+							flags));
+					}
+					break;
+
+				case "ADMIN":
+					if (!AccountService.TryGrantAdmin(
+						this,
+						arg,
+						out _,
+						out _,
+						out string adminError,
+						onSuccessBeforeBroadcast: (userId, username) =>
+						{
+							SendServiceNotice("ChatServ", string.Format("Admin permission granted to user {0} ({1}).", userId, username));
+						}))
+					{
+						SendServiceNotice("ChatServ", adminError);
+					}
+					break;
+
+				case "DROP":
+					if (this.Role != UserRole.Admin)
+					{
+						SendServiceNotice("ChatServ", "ERROR: Admin permissions required.");
+						return;
+					}
+					if (string.IsNullOrEmpty(arg))
+					{
+						SendServiceNotice("ChatServ", "Usage: DROP <nick|slot>");
+						return;
+					}
+					IChatClient target = int.TryParse(arg, out int slot) && slot > 0
+						? Server.GetClientById(slot)
+						: Server.GetClientByName(arg);
+					if (!AccountService.TryDropUser(this, target, out string dropError))
+					{
+						SendServiceNotice("ChatServ", dropError);
+					}
+					break;
+
+				default:
+					SendChatServHelp();
+					break;
+			}
+		}
+
+		private void SendChatServHelp()
+		{
+			SendServiceNotice("ChatServ", "ChatServ commands:");
+			SendServiceNotice("ChatServ", "  USERS                - List online users, slots, channels, and flags");
+			if (this.Role == UserRole.Admin)
+			{
+				SendServiceNotice("ChatServ", "  ADMIN <username>     - Grant Admin permissions to a registered user");
+				SendServiceNotice("ChatServ", "  DROP <nick|slot>     - Disconnect a user from the chat server");
 			}
 		}
 
@@ -1060,7 +1480,270 @@ namespace chat
 				return;
 			}
 
-			SendNumeric(482, ircChan, "Channel mode changes are coming in Phase 3");
+			if (this.Prefs.GetChannelNumber() != chNo)
+			{
+				SendNumeric(442, ircChan, "You're not on that channel");
+				return;
+			}
+
+			if (!this.Prefs.IsChannelOP())
+			{
+				SendNumeric(482, ircChan, "You're not channel operator");
+				return;
+			}
+
+			bool adding = true;
+			int paramIndex = 2;
+			foreach (char c in modeArg)
+			{
+				if (c == '+')
+				{
+					adding = true;
+					continue;
+				}
+				if (c == '-')
+				{
+					adding = false;
+					continue;
+				}
+
+				switch (c)
+				{
+					case 'k':
+						if (adding)
+						{
+							string key = msg.GetParam(paramIndex++)?.Trim();
+							if (string.IsNullOrEmpty(key))
+							{
+								SendNumeric(461, "MODE", "Not enough parameters");
+								return;
+							}
+							if (!Server.TrySetChannelPassword(this, key, out int pwChNo, out string pwChName, out string pwErr))
+							{
+								SendNoticeFromServer((pwErr ?? "Failed to set password").Trim());
+								return;
+							}
+							Server.BroadcastChannelPasswordChanged(this, pwChNo, pwChName, isProtected: true);
+							SendServiceNotice("NickServ", string.Format("Channel {0} password set to '{1}'.", ircChan, key));
+						}
+						else
+						{
+							// Optional dummy key arg consumed per RFC 2812
+							if (paramIndex < msg.Parameters.Length)
+							{
+								paramIndex++;
+							}
+							if (!Server.TrySetChannelPassword(this, "", out int pwChNo, out string pwChName, out string pwErr))
+							{
+								SendNoticeFromServer((pwErr ?? "Failed to remove password").Trim());
+								return;
+							}
+							Server.BroadcastChannelPasswordChanged(this, pwChNo, pwChName, isProtected: false);
+							SendServiceNotice("NickServ", string.Format("Channel {0} password protection removed.", ircChan));
+						}
+						break;
+
+					case 'o':
+						if (!adding)
+						{
+							SendNoticeFromServer("To transfer channel operator rights, use MODE " + ircChan + " +o <nick>.");
+							if (paramIndex < msg.Parameters.Length)
+							{
+								paramIndex++;
+							}
+							break;
+						}
+
+						string targetNick = msg.GetParam(paramIndex++)?.Trim();
+						if (string.IsNullOrEmpty(targetNick))
+						{
+							SendNumeric(461, "MODE", "Not enough parameters");
+							return;
+						}
+
+						IChatClient opTarget = Server.GetClientByName(targetNick);
+						if (opTarget == null || !opTarget.IsActive || opTarget.Prefs.GetChannelNumber() != chNo)
+						{
+							SendNumeric(441, targetNick, ircChan, "They aren't on that channel");
+							return;
+						}
+
+						if (ReferenceEquals(opTarget, this))
+						{
+							SendNoticeFromServer("You already own this channel.");
+							break;
+						}
+
+						if (!Server.TryChangeChannelOp(
+							this,
+							opTarget.SlotNumber,
+							out IChatClient newOp,
+							out int opChNo,
+							out string opChName,
+							out string opChPw,
+							out string opErr))
+						{
+							SendNoticeFromServer((opErr ?? "Failed to transfer operator status").Trim());
+							return;
+						}
+
+						Server.BroadcastChannelOpChanged(this, newOp, opChNo, opChName, opChPw, previousOpLeft: false);
+						break;
+
+					default:
+						SendNumeric(472, c.ToString(), "is unknown mode char to me");
+						break;
+				}
+			}
+		}
+
+		private void HandleKick(IrcMessage msg)
+		{
+			if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+			{
+				return;
+			}
+
+			string rawChan = msg.GetParam(0)?.Trim();
+			string targetNick = msg.GetParam(1)?.Trim();
+			if (string.IsNullOrEmpty(rawChan) || string.IsNullOrEmpty(targetNick))
+			{
+				SendNumeric(461, "KICK", "Not enough parameters");
+				return;
+			}
+
+			string bareName = rawChan.StartsWith("#", StringComparison.Ordinal) ? rawChan.Substring(1) : rawChan;
+			if (!Server.TryFindChannelByName(bareName, out int chNo, out string canonicalName))
+			{
+				SendNumeric(403, rawChan, "No such channel");
+				return;
+			}
+
+			string ircChan = IrcFormatting.ToIrcChannelName(canonicalName);
+			if (this.Prefs.GetChannelNumber() != chNo)
+			{
+				SendNumeric(442, ircChan, "You're not on that channel");
+				return;
+			}
+
+			if (!this.Prefs.IsChannelOP())
+			{
+				SendNumeric(482, ircChan, "You're not channel operator");
+				return;
+			}
+
+			IChatClient target = Server.GetClientByName(targetNick);
+			if (target == null || !target.IsActive || target.Prefs.GetChannelNumber() != chNo)
+			{
+				SendNumeric(441, targetNick, ircChan, "They aren't on that channel");
+				return;
+			}
+
+			if (!Server.TryDropUserFromChannel(
+				this,
+				target.SlotNumber,
+				out IChatClient dropped,
+				out int oldChNo,
+				out string oldChName,
+				out string err,
+				out ChannelOpPromotion? promotedOp))
+			{
+				SendNoticeFromServer((err ?? "Unable to drop user from channel").Trim());
+				return;
+			}
+
+			Server.BroadcastUserDroppedFromChannel(this, dropped, oldChNo, oldChName);
+			Server.NotifyPromotedOp(promotedOp);
+		}
+
+		private void HandleInvite(IrcMessage msg)
+		{
+			if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+			{
+				return;
+			}
+
+			string targetNick = msg.GetParam(0)?.Trim();
+			string rawChan = msg.GetParam(1)?.Trim();
+			if (string.IsNullOrEmpty(targetNick) || string.IsNullOrEmpty(rawChan))
+			{
+				SendNumeric(461, "INVITE", "Not enough parameters");
+				return;
+			}
+
+			int myChNo = this.Prefs.GetChannelNumber();
+			string myChName = this.Prefs.GetChannelName();
+			string myIrcChan = IrcFormatting.ToIrcChannelName(myChName);
+
+			if (!string.Equals(rawChan, myIrcChan, StringComparison.OrdinalIgnoreCase))
+			{
+				SendNumeric(442, rawChan, "You're not on that channel");
+				return;
+			}
+
+			if (!this.Prefs.IsChannelOP())
+			{
+				SendNumeric(482, myIrcChan, "You're not channel operator");
+				return;
+			}
+
+			IChatClient target = Server.GetClientByName(targetNick);
+			if (target == null || !target.IsActive)
+			{
+				SendNumeric(401, targetNick, "No such nick/channel");
+				return;
+			}
+
+			if (target.Prefs.GetChannelNumber() == myChNo)
+			{
+				SendNumeric(443, target.Username, myIrcChan, "is already on channel");
+				return;
+			}
+
+			SendLine(IrcMessage.Format(this.settings.ServerName, "341", this.Username, target.Username, myIrcChan));
+			target.OnChannelInvite(this, myChNo, myChName, this.Prefs.GetChannelPassword());
+		}
+
+		private void HandleKill(IrcMessage msg)
+		{
+			if (!this.IsActive || Volatile.Read(ref disconnected) != 0)
+			{
+				return;
+			}
+
+			string targetNick = msg.GetParam(0)?.Trim();
+			if (string.IsNullOrEmpty(targetNick))
+			{
+				SendNumeric(461, "KILL", "Not enough parameters");
+				return;
+			}
+
+			if (this.Role != UserRole.Admin)
+			{
+				SendNumeric(481, "Permission Denied- You're not an IRC operator");
+				return;
+			}
+
+			IChatClient target = Server.GetClientByName(targetNick);
+			if (target == null || !target.IsActive)
+			{
+				SendNumeric(401, targetNick, "No such nick/channel");
+				return;
+			}
+
+			AccountService.TryDropUser(this, target, out _);
+		}
+
+		private static bool IsChannelProtected(int channelNumber)
+		{
+			foreach (ChannelInfo info in Server.GetActiveChannelsSnapshot())
+			{
+				if (info.Number == channelNumber)
+				{
+					return info.HasPassword;
+				}
+			}
+			return false;
 		}
 
 		private void HandleIson(IrcMessage msg)
@@ -1366,6 +2049,11 @@ namespace chat
 			SendLine(IrcMessage.FormatWithTrailing(this.settings.ServerName, "NOTICE", text, CurrentNickOrStar()));
 		}
 
+		private void SendServiceNotice(string serviceName, string text)
+		{
+			SendLine(IrcMessage.FormatWithTrailing(serviceName + "!service@" + IrcFormatting.VirtualHost, "NOTICE", text, CurrentNickOrStar()));
+		}
+
 		private bool SendLine(string formattedLine)
 		{
 			if (string.IsNullOrEmpty(formattedLine))
@@ -1535,8 +2223,33 @@ namespace chat
 
 		public void OnUserDroppedFromChannel(IChatClient operatorUser, IChatClient droppedUser, int oldChannelNumber, string oldChannelName)
 		{
-			if (droppedUser == null || operatorUser == null)
+			if (droppedUser == null || operatorUser == null || !this.IsActive)
 			{
+				return;
+			}
+
+			// Server.TryDropUserFromChannel has already reset droppedUser's channel to 0 (Lobby),
+			// so handle droppedUser == this explicitly before checking IsJoinedToChannel(oldChannelNumber).
+			if (ReferenceEquals(droppedUser, this))
+			{
+				bool wasJoined;
+				lock (stateLock)
+				{
+					wasJoined = this.inIrcChannel;
+					this.inIrcChannel = true;
+				}
+
+				if (wasJoined)
+				{
+					SendLine(IrcMessage.FormatWithTrailing(
+						IrcFormatting.FormatHostmask(operatorUser),
+						"KICK",
+						"Dropped to Lobby",
+						IrcFormatting.ToIrcChannelName(oldChannelName),
+						this.Username));
+				}
+
+				SendJoinChannelBurst(0, "Lobby", hasPassword: false);
 				return;
 			}
 
@@ -1548,13 +2261,8 @@ namespace chat
 					"Dropped to Lobby",
 					IrcFormatting.ToIrcChannelName(oldChannelName),
 					droppedUser.Username));
-
-				if (ReferenceEquals(droppedUser, this))
-				{
-					SendJoinChannelBurst(0, "Lobby");
-				}
 			}
-			else if (!ReferenceEquals(droppedUser, this) && IsJoinedToChannel(0))
+			else if (IsJoinedToChannel(0))
 			{
 				SendLine(IrcMessage.Format(IrcFormatting.FormatHostmask(droppedUser), "JOIN", "#Lobby"));
 			}

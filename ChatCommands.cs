@@ -169,147 +169,69 @@ namespace chat
 			}
 
 			IChatClient target = Server.GetClientById(number);
-			if (target == null)
+			if (!AccountService.TryDropUser(item.client, target, out string errorMessage))
 			{
-				item.client.SendLineToUser("ERROR: no such user.");
-				return;
+				item.client.SendLineToUser(errorMessage);
 			}
-
-			target.OnUserDroppedByAdmin(target, item.client);
-			Server.RemoveMe(target, out ChannelOpPromotion? promotedOp);
-			target.Disconnect("dropped by " + item.client.FormattedUser);
-			Server.BroadcastUserDroppedByAdmin(target, item.client);
-			Server.NotifyPromotedOp(promotedOp);
 		}
 
 		private void GrantAdmin()
 		{
-			if (item.client.Role != UserRole.Admin)
+			if (!AccountService.TryGrantAdmin(
+				item.client,
+				commandArg,
+				out _,
+				out _,
+				out string errorMessage,
+				onSuccessBeforeBroadcast: (userId, username) =>
+				{
+					item.client.SendLineToUser(string.Format("Admin permission granted to user {0} ({1})", userId, username));
+				}))
 			{
-				item.client.SendLineToUser("ERROR: Admin permissions required.");
-				return;
-			}
-
-			string username = commandArg.Trim();
-			if (username.Length < 3)
-			{
-				item.client.SendLineToUser("ERROR: username (too short)");
-				return;
-			}
-
-			UserDB.DataStructure dbuser = UserDB.GetInstance().FindByName(username.ToLowerInvariant());
-			if (dbuser == null)
-			{
-				item.client.SendLineToUser("ERROR: No such user");
-				return;
-			}
-
-			if (!UserDB.GetInstance().SetAdmin(dbuser.id))
-			{
-				item.client.SendLineToUser("ERROR: Failed to grant admin permission.");
-				return;
-			}
-
-			item.client.SendLineToUser(string.Format("Admin permission granted to user {0} ({1})", dbuser.id, dbuser.username));
-
-			IChatClient onlineUser = Server.UpgradeOnlineUserToAdmin(dbuser.username);
-			if (onlineUser != null)
-			{
-				Server.BroadcastUserPromotedToAdmin(onlineUser);
+				item.client.SendLineToUser(errorMessage);
 			}
 		}
 
 		// login user
 		private void Login()
 		{
-			if (item.client.Role != UserRole.Guest)
+			if (!AccountService.TryLogin(
+				item.client,
+				commandArg,
+				out _,
+				out string errorMessage,
+				onSuccessBeforeBroadcast: role =>
+				{
+					if (role != UserRole.Admin)
+					{
+						item.client.SendLineToUser("Logged in as " + role.ToString().ToUpperInvariant());
+					}
+				}))
 			{
-				item.client.SendLineToUser("ERROR: Already logged in");
-				return;
-			}
-
-			string password = commandArg.Trim();
-			if (password.Length < 3)
-			{
-				item.client.SendLineToUser("ERROR: Invalid password (too short)");
-				return;
-			}
-
-			UserDB.DataStructure dbuser = UserDB.GetInstance().FindByName(item.client.username.ToLowerInvariant());
-			if (dbuser == null)
-			{
-				item.client.SendLineToUser("ERROR: Unknown user. Please register first.");
-				return;
-			}
-
-			if (!UserDB.VerifyPassword(password, dbuser.password))
-			{
-				item.client.SendLineToUser("ERROR: Wrong password.");
-				return;
-			}
-
-			item.client.Role = (dbuser.admin || dbuser.id == 1)
-				? UserRole.Admin
-				: UserRole.User;
-
-			if (item.client.Role == UserRole.Admin)
-			{
-				Server.BroadcastUserPromotedToAdmin(item.client);
-			}
-			else
-			{
-				item.client.SendLineToUser("Logged in as " + item.client.Role.ToString().ToUpperInvariant());
+				item.client.SendLineToUser(errorMessage);
 			}
 		}
 
 		private void Register()
 		{
-			if (item.client.Role != UserRole.Guest)
-			{
-				item.client.SendLineToUser("ERROR: You are already logged in.");
-				return;
-			}
-
-			string password = commandArg.Trim();
-			if (password.Length < 3)
-			{
-				item.client.SendLineToUser("ERROR: Invalid password (too short)");
-				return;
-			}
-
-			string normalizedUsername = item.client.username.ToLowerInvariant();
-			UserDB.DataStructure existing = UserDB.GetInstance().FindByName(normalizedUsername);
-			if (existing != null)
-			{
-				item.client.SendLineToUser("ERROR: User already registered. Please Login.");
-				return;
-			}
-
-			UserDB.DataStructure dbuser = new UserDB.DataStructure()
-			{
-				username = normalizedUsername,
-				password = UserDB.HashPassword(password),
-				admin = false
-			};
-
-			if (UserDB.GetInstance().StoreUser(dbuser))
-			{
-				if (dbuser.id == 1)
+			if (!AccountService.TryRegister(
+				item.client,
+				commandArg,
+				out _,
+				out string errorMessage,
+				onSuccessBeforeBroadcast: grantedAdmin =>
 				{
-					UserDB.GetInstance().SetAdmin(dbuser.id);
-					item.client.Role = UserRole.Admin;
-					item.client.SendLineToUser("User created. Granting admin permissions (first registered user).");
-					Server.BroadcastUserPromotedToAdmin(item.client);
-				}
-				else
-				{
-					item.client.Role = UserRole.User;
-					item.client.SendLineToUser("User created. Granting user permissions.");
-				}
-			}
-			else
+					if (grantedAdmin)
+					{
+						item.client.SendLineToUser("User created. Granting admin permissions (first registered user).");
+					}
+					else
+					{
+						item.client.SendLineToUser("User created. Granting user permissions.");
+					}
+				}))
 			{
-				item.client.SendLineToUser("ERROR creating user sorry.");
+				item.client.SendLineToUser(errorMessage);
 			}
 		}
 

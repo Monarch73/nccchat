@@ -295,6 +295,25 @@ namespace chat
 			return sb.Length > 1 ? sb.ToString() : "#Lobby";
 		}
 
+		public static bool IsValidIrcChannelName(string channel)
+		{
+			if (string.IsNullOrEmpty(channel) || channel.Length < 2 || channel.Length > 31 || channel[0] != '#')
+			{
+				return false;
+			}
+
+			for (int i = 1; i < channel.Length; i++)
+			{
+				char c = channel[i];
+				if (c <= 32 || c >= 127 || c == ',' || c == '\x07')
+				{
+					return false;
+				}
+			}
+
+			return true;
+		}
+
 		public static bool IsValidIrcNick(string nick)
 		{
 			if (string.IsNullOrEmpty(nick) || nick.Length < 3 || nick.Length > 20)

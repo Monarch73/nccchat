@@ -145,7 +145,11 @@ ssh alice@localhost -p 2222
 Server: localhost
 Port:   6667
 ```
-You are automatically joined to `#Lobby` (or can `/join #Lobby`) and share messages and private `/msg <nick>` whispers live with Telnet and SSH users.
+You are automatically joined to `#Lobby` and share channels, whispers (`/msg <nick>`), and accounts live with Telnet and SSH users:
+- **Register / Log in:** `/msg NickServ REGISTER <password>`, `/msg NickServ IDENTIFY <password>`, or supply your password as the IRC server password (`PASS`).
+- **Channels:** `/join #MyRoom [password]` creates or joins a room (automatically parting your previous room to match `nccchat`'s single-channel model); `/part #MyRoom` returns you to `#Lobby`; `/list` shows all active rooms.
+- **Channel OP:** `/mode #MyRoom +k <password>`, `/mode #MyRoom -k`, `/mode #MyRoom +o <nick>`, `/kick #MyRoom <nick>`, `/invite <nick> #MyRoom`.
+- **Users & Admin:** `/msg ChatServ USERS`, `/msg ChatServ ADMIN <user>`, `/msg ChatServ DROP <nick|slot>` (or `/kill <nick>`).
 
 > **Note:** When running in Docker behind a NAT bridge, multiple connections from the same host machine may appear from the same Docker gateway IP and trigger the server's one-connection-per-IP limit. Connections from distinct client IPs work normally.
 
