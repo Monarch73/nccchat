@@ -38,7 +38,7 @@ namespace chat
 			this.settings = settings ?? new WebSettings();
 			this.serverName = string.IsNullOrWhiteSpace(serverName) ? "nccchat.local" : serverName.Trim();
 			this.transportPorts = transportPorts ?? new WebTransportPortsDto();
-			this.appVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.6.0";
+			this.appVersion = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.6.1";
 		}
 
 		public void Start()
@@ -86,16 +86,47 @@ namespace chat
 				builtApp.UseForwardedHeaders(forwardedOptions);
 			}
 
+			if (this.settings.EnforceCanonicalHost && !string.IsNullOrEmpty(this.settings.PublicHost))
+			{
+				builtApp.Use(async (context, next) =>
+				{
+					bool isLoopbackHealthCheck =
+						context.Request.Path.Equals("/healthz", StringComparison.OrdinalIgnoreCase) &&
+						IsLoopbackAddress(context.Connection.RemoteIpAddress);
+
+					if (!isLoopbackHealthCheck)
+					{
+						HostString reqHost = context.Request.Host;
+						string normalizedHost = reqHost.HasValue ? NormalizeHostForCompare(reqHost.Host) : string.Empty;
+						if (!string.Equals(normalizedHost, this.settings.PublicHost, StringComparison.OrdinalIgnoreCase))
+						{
+							context.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
+							context.Response.ContentType = "text/plain; charset=utf-8";
+							await context.Response.WriteAsync("Misdirected Request.").ConfigureAwait(false);
+							return;
+						}
+					}
+
+					await next().ConfigureAwait(false);
+				});
+			}
+
 			// Security headers on every HTTP response
 			builtApp.Use(async (context, next) =>
 			{
+				bool isHttps = context.Request.IsHttps;
 				IHeaderDictionary headers = context.Response.Headers;
-				headers["Content-Security-Policy"] =
-					"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+				headers["Content-Security-Policy"] = isHttps
+					? "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+					: "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 				headers["X-Content-Type-Options"] = "nosniff";
 				headers["X-Frame-Options"] = "DENY";
 				headers["Referrer-Policy"] = "no-referrer";
 				headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+				if (isHttps && this.settings.EnableHsts)
+				{
+					headers["Strict-Transport-Security"] = "max-age=31536000";
+				}
 				await next().ConfigureAwait(false);
 			});
 
@@ -151,10 +182,16 @@ namespace chat
 				ctx.Response.Headers["Cache-Control"] = "no-store";
 				int onlineUsers = WebProtocol.BuildUsersSnapshot().Count;
 				int activeChannels = Server.GetActiveChannelsSnapshot().Count;
+				string displayServerName =
+					!string.IsNullOrEmpty(this.settings.PublicHost) &&
+					string.Equals(this.serverName, IrcSettings.DefaultServerName, StringComparison.OrdinalIgnoreCase)
+						? this.settings.PublicHost
+						: this.serverName;
 
 				string json = WebProtocol.Serialize(new
 				{
-					serverName = this.serverName,
+					serverName = displayServerName,
+					publicHost = this.settings.PublicHost,
 					version = this.appVersion,
 					onlineUsers,
 					activeChannels,
@@ -181,12 +218,15 @@ namespace chat
 			string endpointText = isDualStack
 				? "[::]:" + this.settings.Port + " (dual-stack IPv4/IPv6)"
 				: "0.0.0.0:" + this.settings.Port;
+			string hostText = !string.IsNullOrEmpty(this.settings.PublicHost)
+				? ", public host: " + this.settings.PublicHost + (this.settings.EnforceCanonicalHost ? " [enforced]" : string.Empty)
+				: string.Empty;
 			string proxyText = (this.settings.TrustedProxies != null && this.settings.TrustedProxies.Length > 0)
 				? ", trusted proxies: " + string.Join(", ", this.settings.TrustedProxies)
 				: string.Empty;
 
-			Console.WriteLine("Web Chat Server started on {0} (idle timeout: {1}, keepalive: {2}, flood: {3}{4}).",
-				endpointText, idleText, pingText, floodText, proxyText);
+			Console.WriteLine("Web Chat Server started on {0} (idle timeout: {1}, keepalive: {2}, flood: {3}{4}{5}).",
+				endpointText, idleText, pingText, floodText, hostText, proxyText);
 		}
 
 		public void Stop()
@@ -376,14 +416,21 @@ namespace chat
 							return true;
 						}
 					}
-					else if (string.Equals(originUri.Host, allowed, StringComparison.OrdinalIgnoreCase))
+					else if (string.Equals(originUri.Host, allowed, StringComparison.OrdinalIgnoreCase) &&
+					         (!context.Request.IsHttps || string.Equals(originUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
 					{
 						return true;
 					}
 				}
 			}
 
-			// Default same-origin check against HTTP Host header
+			// Default same-origin check against HTTP Host header (preventing http:// -> wss:// downgrade)
+			if (context.Request.IsHttps &&
+			    !string.Equals(originUri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+			{
+				return false;
+			}
+
 			HostString requestHost = context.Request.Host;
 			if (!requestHost.HasValue)
 			{
@@ -403,6 +450,21 @@ namespace chat
 			}
 
 			return originUri.IsDefaultPort;
+		}
+
+		private static bool IsLoopbackAddress(IPAddress address)
+		{
+			if (address == null)
+			{
+				return false;
+			}
+
+			if (address.IsIPv4MappedToIPv6)
+			{
+				address = address.MapToIPv4();
+			}
+
+			return IPAddress.IsLoopback(address);
 		}
 
 		private static string NormalizeHostForCompare(string host)
@@ -450,6 +512,11 @@ namespace chat
 					if (System.Net.IPNetwork.TryParse(entry, out System.Net.IPNetwork network))
 					{
 						options.KnownIPNetworks.Add(network);
+						if (network.BaseAddress.AddressFamily == AddressFamily.InterNetwork)
+						{
+							// Also add IPv4-mapped IPv6 CIDR for dual-stack Kestrel sockets
+							options.KnownIPNetworks.Add(new System.Net.IPNetwork(network.BaseAddress.MapToIPv6(), 96 + network.PrefixLength));
+						}
 					}
 					else
 					{

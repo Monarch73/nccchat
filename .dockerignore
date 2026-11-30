@@ -14,4 +14,9 @@ irc_tls_*.pem
 Changelog.txt
 Dockerfile
 docker-compose.yml
+docker-compose.*.yml
 .dockerignore
+.env
+.env.*
+https
+docs

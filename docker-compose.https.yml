@@ -1,0 +1,81 @@
+# Integrated lightweight Let's Encrypt HTTPS frontend (Caddy) for nccchat.
+#
+# Quick start:
+#   cp .env.https.example .env
+#   # Edit .env with CHAT_WEB_DOMAIN, CHAT_WEB_HOSTNAME, and optional CHAT_ACME_EMAIL
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+#
+# Persistence:
+#   Let's Encrypt certificates and ACME account keys are persisted inside the same
+#   `nccchat_data` volume as chat.db, SSH host keys, and IRC TLS certs (/data/caddy/).
+#
+# Native Linux IPv6 real-IP preservation:
+#   Standard Docker IPv4 bridge networks SNAT incoming IPv6 traffic through docker-proxy,
+#   which can cause IPv6 visitors to collide on nccchat's 1-connection-per-IP limit.
+#   See README.md and docs/web/phase-3-hardening-https-and-deploy.md for the documented
+#   `network_mode: host` Linux override that preserves native IPv4 and IPv6 client IPs.
+
+services:
+  nccchat:
+    # Override base ports so Kestrel (:8080) is NOT exposed on the host and can
+    # only be reached through the Caddy HTTPS frontend on the internal network.
+    ports: !override
+      - "${CHAT_PORT:-9000}:9000"
+      - "${CHAT_SSH_PORT:-2222}:2222"
+      - "${CHAT_IRC_PORT:-6667}:6667"
+      - "${CHAT_IRC_TLS_PORT:-6697}:6697"
+    environment:
+      CHAT_WEB_PORT: "8080"
+      CHAT_WEB_DOMAIN: "${CHAT_WEB_DOMAIN:-}"
+      CHAT_WEB_HOSTNAME: "${CHAT_WEB_HOSTNAME:-}"
+      CHAT_WEB_FQDN: "${CHAT_WEB_FQDN:-}"
+      CHAT_WEB_HSTS: "${CHAT_WEB_HSTS:-true}"
+      CHAT_WEB_ENFORCE_HOST: "${CHAT_WEB_ENFORCE_HOST:-true}"
+      CHAT_WEB_TRUSTED_PROXIES: "${CHAT_WEB_TRUSTED_PROXIES:-172.29.0.2,127.0.0.1,::1}"
+    networks:
+      nccchat_web:
+        ipv4_address: "${CHAT_HTTPS_APP_IP:-172.29.0.10}"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: nccchat-https
+    restart: always
+    depends_on:
+      - nccchat
+    ports:
+      - "${CHAT_HTTPS_HTTP_PORT:-80}:80"
+      - "${CHAT_HTTPS_PORT:-443}:443"
+      - "${CHAT_HTTPS_PORT:-443}:443/udp"
+    environment:
+      CHAT_WEB_DOMAIN: "${CHAT_WEB_DOMAIN:-}"
+      CHAT_WEB_HOSTNAME: "${CHAT_WEB_HOSTNAME:-}"
+      CHAT_WEB_FQDN: "${CHAT_WEB_FQDN:-}"
+      CHAT_ACME_EMAIL: "${CHAT_ACME_EMAIL:-}"
+      CHAT_ACME_CA: "${CHAT_ACME_CA:-}"
+      CHAT_HTTPS_LOCAL_TLS: "${CHAT_HTTPS_LOCAL_TLS:-false}"
+      CHAT_UPSTREAM: "nccchat:8080"
+      XDG_DATA_HOME: "/data"
+      XDG_CONFIG_HOME: "/data/caddy-config"
+    entrypoint: ["/bin/sh", "/etc/caddy/entrypoint.sh"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - DAC_OVERRIDE
+    tmpfs:
+      - /config
+    volumes:
+      - ./https/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./https/entrypoint.sh:/etc/caddy/entrypoint.sh:ro
+      # Shares the same persistent volume as nccchat (certs stored under /data/caddy/)
+      - nccchat_data:/data
+    networks:
+      nccchat_web:
+        ipv4_address: "${CHAT_HTTPS_PROXY_IP:-172.29.0.2}"
+
+networks:
+  nccchat_web:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${CHAT_HTTPS_SUBNET:-172.29.0.0/24}"

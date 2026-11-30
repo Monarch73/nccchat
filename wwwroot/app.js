@@ -285,19 +285,19 @@ async function loadServerInfo() {
     const userLabel = info.onlineUsers === 1 ? '1 user online' : `${info.onlineUsers} users online`;
     const chanLabel = info.activeChannels === 1 ? '1 active channel' : `${info.activeChannels} active channels`;
     serverStatusPill.textContent = `${userLabel} · ${chanLabel}`;
-    renderTransportsInfo(info.transports);
+    renderTransportsInfo(info.transports, info.publicHost);
   } catch {
     serverStatusPill.textContent = 'Server status unavailable';
   }
 }
 
-function renderTransportsInfo(transports) {
+function renderTransportsInfo(transports, publicHost) {
   transportsList.replaceChildren();
   if (!transports) {
     return;
   }
 
-  const host = window.location.hostname || 'localhost';
+  const host = publicHost || window.location.hostname || 'localhost';
   const rows = [];
   if (transports.telnetPort > 0) rows.push(['Telnet', `${host}:${transports.telnetPort}`]);
   if (transports.sshPort > 0) rows.push(['SSH', `ssh <nick>@${host} -p ${transports.sshPort}`]);

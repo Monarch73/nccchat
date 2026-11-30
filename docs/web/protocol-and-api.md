@@ -20,7 +20,8 @@ All HTTP endpoints are served by Kestrel inside `WebChatServer` on the configure
 
 ```json
 {
-  "serverName": "nccchat.local",
+  "serverName": "chat.example.com",
+  "publicHost": "chat.example.com",
   "version": "1.6.0",
   "onlineUsers": 4,
   "activeChannels": 2,
@@ -33,14 +34,15 @@ All HTTP endpoints are served by Kestrel inside `WebChatServer` on the configure
 }
 ```
 
-> **Note:** `transports` reflects configured display ports (or omits disabled transports where port = `0`), allowing the landing page's *"Also connect via Telnet / SSH / IRC"* info card to stay accurate without hardcoding ports in HTML.
+> **Note:** `publicHost` is included when `CHAT_WEB_DOMAIN` / `CHAT_WEB_HOSTNAME` / `CHAT_WEB_FQDN` is configured (omitted when unset), and `transports` reflects configured display ports so the landing page's *"Also connect via Telnet / SSH / IRC"* card displays the canonical hostname and active ports automatically.
 
 ### Default HTTP Security Headers
 
-Applied to every HTTP response:
+Applied to every HTTP response (over HTTPS, `connect-src` tightens to `'self' wss:` and `Strict-Transport-Security` is added when `CHAT_WEB_HSTS` is enabled):
 
 ```http
-Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+Strict-Transport-Security: max-age=31536000
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 Referrer-Policy: no-referrer

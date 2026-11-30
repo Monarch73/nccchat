@@ -54,7 +54,7 @@ dotnet run -- 9001 2223
 
 ### Configuration (`appsettings.json` & Environment Variables)
 
-SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (environment variables take precedence over `appsettings.json`):
+SSH, IRC, and Web transport defaults live in [appsettings.json](appsettings.json) (environment variables take precedence over `appsettings.json`):
 
 ```json
 {
@@ -72,6 +72,21 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
     "FloodBurst": 15,
     "FloodLinesPerSecond": 3,
     "MaxPendingConnections": 32
+  },
+  "Web": {
+    "Port": 8080,
+    "Domain": "",
+    "Hostname": "",
+    "Fqdn": "",
+    "EnableHsts": true,
+    "EnforceCanonicalHost": false,
+    "PingIntervalSeconds": 30,
+    "IdleTimeoutSeconds": 1800,
+    "MaxPendingConnections": 32,
+    "FloodBurst": 15,
+    "FloodLinesPerSecond": 3,
+    "TrustedProxies": "",
+    "AllowedOrigins": ""
   }
 }
 ```
@@ -98,19 +113,27 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
 | `CHAT_IRC_FLOOD_RATE` | `3` | Per-client IRC flood refill rate in lines/sec (`0` / `off` = disabled; also supports `Irc__FloodLinesPerSecond`) |
 | `CHAT_IRC_MAX_PENDING` | `32` | Maximum concurrent unregistered IRC handshakes (also supports `Irc__MaxPendingConnections`) |
 | `CHAT_WEB_PORT` | `8080` | Built-in HTTP + WebSocket web frontend port (overridden by 4th CLI argument; set to `0` or `off` to disable; also supports `Web__Port`) |
+| `CHAT_WEB_DOMAIN` | *(empty)* | Base website domain name, e.g. `example.com` (combined with `CHAT_WEB_HOSTNAME` into the public FQDN; also supports `Web__Domain`) |
+| `CHAT_WEB_HOSTNAME` | *(empty)* | Optional website hostname/subdomain label, e.g. `chat` (`""` or `"@"` serves the apex `CHAT_WEB_DOMAIN`; also supports `Web__Hostname`) |
+| `CHAT_WEB_FQDN` | *(composed from hostname + domain)* | Explicit full public website hostname (e.g. `chat.example.com`), overriding `CHAT_WEB_HOSTNAME` + `CHAT_WEB_DOMAIN` (also supports `Web__Fqdn`) |
+| `CHAT_WEB_HSTS` | `true` | Emit `Strict-Transport-Security: max-age=31536000` on HTTPS requests (also supports `Web__EnableHsts`) |
+| `CHAT_WEB_ENFORCE_HOST` | `false` (`true` in HTTPS Compose) | Reject requests whose `Host` header does not match the configured public host with `421` (exempts loopback `/healthz`; also supports `Web__EnforceCanonicalHost`) |
 | `CHAT_WEB_PING_INTERVAL` | `30` | WebSocket keepalive interval in seconds (`min 5`, or `0`/`off` to disable; also supports `Web__PingIntervalSeconds`) |
 | `CHAT_WEB_IDLE_TIMEOUT` | `1800` | Web inactivity timeout in seconds (`0` / `off` = disabled; also supports `Web__IdleTimeoutSeconds`) |
-| `CHAT_WEB_TRUSTED_PROXIES` | *(empty — disabled)* | Comma-separated proxy IPs/CIDRs (e.g. `172.17.0.1,127.0.0.1,::1`) allowed to forward `X-Forwarded-For` / `X-Forwarded-Proto` from a reverse proxy such as `nginx` |
-| `CHAT_WEB_ALLOWED_ORIGINS` | *(same-origin)* | Optional comma-separated list of allowed WebSocket `Origin` hosts/URLs (defaults to matching the request `Host`) |
+| `CHAT_WEB_TRUSTED_PROXIES` | *(empty — disabled)* | Comma-separated proxy IPs/CIDRs (e.g. `172.29.0.2,127.0.0.1,::1`) allowed to forward `X-Forwarded-For` / `X-Forwarded-Proto` from a reverse proxy such as Caddy or `nginx` |
+| `CHAT_WEB_ALLOWED_ORIGINS` | *(same-origin)* | Optional comma-separated list of allowed WebSocket `Origin` hosts/URLs (defaults to matching the request `Host` and requiring `https://` over HTTPS) |
 | `CHAT_WEB_FLOOD_BURST` | `15` | Per-client WebSocket flood token bucket burst size (also supports `Web__FloodBurst`) |
 | `CHAT_WEB_FLOOD_RATE` | `3` | Per-client WebSocket flood refill rate in messages/sec (`0` / `off` = disabled; also supports `Web__FloodLinesPerSecond`) |
 | `CHAT_WEB_MAX_PENDING` | `32` | Maximum concurrent unauthenticated WebSocket handshakes (also supports `Web__MaxPendingConnections`) |
+| `CHAT_ACME_EMAIL` | *(empty)* | *(HTTPS Compose / Caddy)* Optional contact email for Let's Encrypt certificate expiry notices |
+| `CHAT_ACME_CA` | *(Let's Encrypt production)* | *(HTTPS Compose / Caddy)* Optional ACME directory URL (e.g. Let's Encrypt staging URL for dry-run testing) |
+| `CHAT_HTTPS_LOCAL_TLS` | `false` | *(HTTPS Compose / Caddy)* Set `true` for offline/local HTTPS testing with Caddy's internal CA (e.g. `CHAT_WEB_FQDN=localhost`) |
 
 ---
 
 ## Running with Docker
 
-Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.6.0`).
+Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.6.1`).
 
 ### Docker Compose (Recommended)
 
@@ -133,10 +156,33 @@ docker compose logs -f
 docker compose down
 ```
 
-#### Database Persistence Options
-- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml`. `chat.db`, SSH host keys, and IRC TLS certificates survive `docker compose down` (use `docker compose down -v` to delete the volume).
-- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` to store `chat.db`, SSH host keys, and IRC TLS certificates directly in a local `./data` directory.
-- **Ephemeral (no persistence):** Remove or comment out the `volumes:` section in `docker-compose.yml`.
+#### Database & Certificate Persistence Options
+- **Named Docker volume (default):** Keeps `nccchat_data:/data` in `docker-compose.yml` (and shared by Caddy in `docker-compose.https.yml`). `chat.db`, SSH host keys, IRC TLS certificates, and Let's Encrypt certificates (`/data/caddy/`) all survive `docker compose down` (use `docker compose down -v` to delete the volume).
+- **Host bind mount:** Replace `- nccchat_data:/data` with `- ./data:/data` in `docker-compose.yml` (and in `docker-compose.https.yml` for `caddy`) to store all data and certificates directly in a local `./data` directory.
+- **Ephemeral (no persistence):** Remove or comment out the `volumes:` section in `docker-compose.yml` (not recommended with Let's Encrypt, as re-issuing certificates on every restart can hit ACME rate limits).
+
+### Integrated HTTPS with Let's Encrypt (Docker Compose + Caddy)
+
+To expose the web frontend over automatic Let's Encrypt HTTPS/WSS on ports **`80`** and **`443`** with a configurable domain and hostname, layer [docker-compose.https.yml](docker-compose.https.yml) on top of `docker-compose.yml`:
+
+1. Point your DNS `A` (and optionally `AAAA`) record for `<hostname>.<domain>` (e.g. `chat.example.com`) to your server and open inbound TCP `80`, TCP `443`, and UDP `443`.
+2. Copy [.env.https.example](.env.https.example) to `.env` and configure your domain and hostname:
+   ```bash
+   cp .env.https.example .env
+   # Example .env:
+   #   CHAT_WEB_DOMAIN=example.com
+   #   CHAT_WEB_HOSTNAME=chat
+   #   CHAT_ACME_EMAIL=admin@example.com
+   ```
+   *(Leave `CHAT_WEB_HOSTNAME` empty or `@` to serve the apex domain directly, or set `CHAT_WEB_FQDN` to override both.)*
+3. Start the stack (builds/uses `nccchat` alongside the lightweight `caddy:2-alpine` frontend, keeps port `8080` private on an internal network, and persists Let's Encrypt certificates in the same `nccchat_data` volume under `/data/caddy/`):
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+   ```
+
+> **Tip (Staging Dry-Run):** Set `CHAT_ACME_CA=https://acme-staging-v02.api.letsencrypt.org/directory` in `.env` first to verify DNS and port forwarding without consuming Let's Encrypt production rate limits, then remove `CHAT_ACME_CA` and restart for a production certificate.
+
+> **Linux IPv6 Real-IP Preservation (`network_mode: host`):** On Linux hosts serving visitors over IPv6 (`AAAA` DNS records), Docker's default IPv4 bridge SNATs incoming IPv6 connections through `docker-proxy`, which can cause IPv6 visitors to collide on `nccchat`'s one-connection-per-IP check. See [docs/web/phase-3-hardening-https-and-deploy.md](docs/web/phase-3-hardening-https-and-deploy.md) for the ready-to-use `network_mode: host` override for Caddy that preserves native IPv4 and IPv6 client addresses.
 
 ### Standalone Docker CLI
 
@@ -160,7 +206,7 @@ docker build -t monarch75/nccchat:latest .
 
 **Via Web Browser** (Desktop & Mobile, Dark/Light mode):
 ```text
-http://localhost:8080  (or https://your-domain via nginx reverse proxy)
+http://localhost:8080  (or https://<hostname>.<domain> via docker-compose.https.yml)
 ```
 
 **Via Telnet** (e.g., `telnet`, PuTTY in Telnet mode, SyncTERM, or NetTerm):

@@ -37,6 +37,10 @@ namespace chat
 			Console.WriteLine("Web port used: " + (webSettings.IsEnabled ? webSettings.Port.ToString() : "disabled"));
 			if (webSettings.IsEnabled)
 			{
+				if (!string.IsNullOrEmpty(webSettings.PublicHost))
+				{
+					Console.WriteLine("Web public host: " + webSettings.PublicHost + (webSettings.EnforceCanonicalHost ? " (canonical host enforced)" : string.Empty));
+				}
 				Console.WriteLine("Web idle timeout: " + (webSettings.IdleTimeout > TimeSpan.Zero ? ((int)webSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
 				Console.WriteLine("Web keepalive interval: " + (webSettings.PingInterval > TimeSpan.Zero ? ((int)webSettings.PingInterval.TotalSeconds) + "s" : "disabled"));
 			}

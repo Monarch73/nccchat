@@ -47,6 +47,8 @@ namespace chat
 	public sealed class WebSettings
 	{
 		public const int DefaultPort = 8080;
+		public const bool DefaultEnableHsts = true;
+		public const bool DefaultEnforceCanonicalHost = false;
 		public const int DefaultPingIntervalSeconds = 30;
 		public const int MinPingIntervalSeconds = 5;
 		public const int DefaultIdleTimeoutSeconds = 1800;
@@ -55,6 +57,11 @@ namespace chat
 		public const int DefaultFloodLinesPerSecond = 3;
 
 		public int Port { get; init; } = DefaultPort;
+		public string Domain { get; init; }
+		public string Hostname { get; init; }
+		public string PublicHost { get; init; }
+		public bool EnableHsts { get; init; } = DefaultEnableHsts;
+		public bool EnforceCanonicalHost { get; init; } = DefaultEnforceCanonicalHost;
 		public TimeSpan PingInterval { get; init; } = TimeSpan.FromSeconds(DefaultPingIntervalSeconds);
 		public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(DefaultIdleTimeoutSeconds);
 		public int MaxPendingConnections { get; init; } = DefaultMaxPendingConnections;
@@ -210,6 +217,11 @@ namespace chat
 		public static WebSettings LoadWebSettings(string cliPortArg = null)
 		{
 			int port = WebSettings.DefaultPort;
+			string domain = null;
+			string hostname = null;
+			string fqdn = null;
+			bool enableHsts = WebSettings.DefaultEnableHsts;
+			bool enforceCanonicalHost = WebSettings.DefaultEnforceCanonicalHost;
 			int pingIntervalSeconds = WebSettings.DefaultPingIntervalSeconds;
 			int idleTimeoutSeconds = WebSettings.DefaultIdleTimeoutSeconds;
 			int maxPendingConnections = WebSettings.DefaultMaxPendingConnections;
@@ -224,6 +236,11 @@ namespace chat
 				TryLoadWebFromJson(
 					settingsPath,
 					ref port,
+					ref domain,
+					ref hostname,
+					ref fqdn,
+					ref enableHsts,
+					ref enforceCanonicalHost,
 					ref pingIntervalSeconds,
 					ref idleTimeoutSeconds,
 					ref maxPendingConnections,
@@ -234,6 +251,17 @@ namespace chat
 			}
 
 			port = ResolvePortOverride(cliPortArg, "CHAT_WEB_PORT", "Web__Port", port, allowZeroToDisable: true);
+
+			domain = ResolveStringEnvOverride("CHAT_WEB_DOMAIN", "Web__Domain", domain);
+			hostname = ResolveStringEnvOverride("CHAT_WEB_HOSTNAME", "Web__Hostname", hostname);
+			fqdn = ResolveStringEnvOverride("CHAT_WEB_FQDN", "Web__Fqdn", fqdn);
+			enableHsts = ResolveBoolEnvOverride("CHAT_WEB_HSTS", "Web__EnableHsts", enableHsts);
+			enforceCanonicalHost = ResolveBoolEnvOverride("CHAT_WEB_ENFORCE_HOST", "Web__EnforceCanonicalHost", enforceCanonicalHost);
+
+			string sanitizedDomain = NormalizeConfiguredDnsValue(domain, "Web:Domain / CHAT_WEB_DOMAIN", allowApexMarker: false);
+			string sanitizedHostname = NormalizeConfiguredDnsValue(hostname, "Web:Hostname / CHAT_WEB_HOSTNAME", allowApexMarker: true);
+			string sanitizedFqdn = NormalizeConfiguredDnsValue(fqdn, "Web:Fqdn / CHAT_WEB_FQDN", allowApexMarker: false);
+			string publicHost = ComposePublicHost(sanitizedFqdn, sanitizedHostname, sanitizedDomain);
 
 			pingIntervalSeconds = ResolveSecondsEnvOverride(
 				primaryEnvVar: "CHAT_WEB_PING_INTERVAL",
@@ -285,6 +313,11 @@ namespace chat
 			return new WebSettings
 			{
 				Port = port,
+				Domain = sanitizedDomain,
+				Hostname = sanitizedHostname,
+				PublicHost = publicHost,
+				EnableHsts = enableHsts,
+				EnforceCanonicalHost = enforceCanonicalHost,
 				PingInterval = pingIntervalSeconds > 0 ? TimeSpan.FromSeconds(pingIntervalSeconds) : TimeSpan.Zero,
 				IdleTimeout = idleTimeoutSeconds > 0 ? TimeSpan.FromSeconds(idleTimeoutSeconds) : TimeSpan.Zero,
 				MaxPendingConnections = maxPendingConnections,
@@ -461,6 +494,11 @@ namespace chat
 		private static void TryLoadWebFromJson(
 			string path,
 			ref int port,
+			ref string domain,
+			ref string hostname,
+			ref string fqdn,
+			ref bool enableHsts,
+			ref bool enforceCanonicalHost,
 			ref int pingIntervalSeconds,
 			ref int idleTimeoutSeconds,
 			ref int maxPendingConnections,
@@ -483,6 +521,37 @@ namespace chat
 					if (TryReadPort(webSection, "Web", "Port", allowZeroToDisable: true, out int parsedPort))
 					{
 						port = parsedPort;
+					}
+
+					if (TryGetPropertyIgnoreCase(webSection, "Domain", out JsonElement domainEl) &&
+					    domainEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrWhiteSpace(domainEl.GetString()))
+					{
+						domain = domainEl.GetString().Trim();
+					}
+
+					if (TryGetPropertyIgnoreCase(webSection, "Hostname", out JsonElement hostnameEl) &&
+					    hostnameEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrWhiteSpace(hostnameEl.GetString()))
+					{
+						hostname = hostnameEl.GetString().Trim();
+					}
+
+					if (TryGetPropertyIgnoreCase(webSection, "Fqdn", out JsonElement fqdnEl) &&
+					    fqdnEl.ValueKind == JsonValueKind.String &&
+					    !string.IsNullOrWhiteSpace(fqdnEl.GetString()))
+					{
+						fqdn = fqdnEl.GetString().Trim();
+					}
+
+					if (TryReadBool(webSection, "EnableHsts", out bool parsedHsts))
+					{
+						enableHsts = parsedHsts;
+					}
+
+					if (TryReadBool(webSection, "EnforceCanonicalHost", out bool parsedEnforceHost))
+					{
+						enforceCanonicalHost = parsedEnforceHost;
 					}
 
 					if (TryReadSeconds(webSection, "Web", "PingIntervalSeconds", minPositiveValue: WebSettings.MinPingIntervalSeconds, allowZeroToDisable: true, out int parsedPing))
@@ -525,6 +594,144 @@ namespace chat
 			{
 				Console.WriteLine("Warning: failed to read {0}: {1}", path, ex.Message);
 			}
+		}
+
+		private static bool TryReadBool(JsonElement section, string propertyName, out bool result)
+		{
+			result = false;
+			if (!TryGetPropertyIgnoreCase(section, propertyName, out JsonElement element))
+			{
+				return false;
+			}
+
+			if (element.ValueKind == JsonValueKind.True)
+			{
+				result = true;
+				return true;
+			}
+
+			if (element.ValueKind == JsonValueKind.False)
+			{
+				result = false;
+				return true;
+			}
+
+			if (element.ValueKind == JsonValueKind.String &&
+			    TryParseBool(element.GetString(), out bool parsed))
+			{
+				result = parsed;
+				return true;
+			}
+
+			return false;
+		}
+
+		private static string NormalizeConfiguredDnsValue(string raw, string sourceLabel, bool allowApexMarker)
+		{
+			if (string.IsNullOrWhiteSpace(raw))
+			{
+				return null;
+			}
+
+			string trimmed = raw.Trim();
+			if (allowApexMarker && string.Equals(trimmed, "@", StringComparison.Ordinal))
+			{
+				return null;
+			}
+
+			string sanitized = SanitizeDnsHostname(trimmed);
+			if (sanitized == null)
+			{
+				Console.WriteLine("Warning: invalid DNS hostname '{0}' for {1}; ignoring.", trimmed, sourceLabel);
+			}
+			return sanitized;
+		}
+
+		internal static string ComposePublicHost(string fqdn, string hostname, string domain)
+		{
+			if (!string.IsNullOrEmpty(fqdn))
+			{
+				return fqdn;
+			}
+
+			if (!string.IsNullOrEmpty(hostname) && !string.IsNullOrEmpty(domain))
+			{
+				if (string.Equals(hostname, domain, StringComparison.OrdinalIgnoreCase) ||
+				    hostname.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+				{
+					return hostname;
+				}
+
+				string combined = hostname + "." + domain;
+				return SanitizeDnsHostname(combined);
+			}
+
+			if (!string.IsNullOrEmpty(domain))
+			{
+				return domain;
+			}
+
+			if (!string.IsNullOrEmpty(hostname))
+			{
+				return hostname;
+			}
+
+			return null;
+		}
+
+		internal static string SanitizeDnsHostname(string raw)
+		{
+			if (string.IsNullOrWhiteSpace(raw))
+			{
+				return null;
+			}
+
+			string trimmed = raw.Trim().ToLowerInvariant();
+			if (trimmed.EndsWith(".", StringComparison.Ordinal))
+			{
+				trimmed = trimmed.Substring(0, trimmed.Length - 1);
+			}
+
+			if (trimmed.Length == 0 || trimmed.Length > 253)
+			{
+				return null;
+			}
+
+			if (trimmed.StartsWith(".", StringComparison.Ordinal) ||
+			    trimmed.EndsWith(".", StringComparison.Ordinal) ||
+			    trimmed.Contains("..", StringComparison.Ordinal))
+			{
+				return null;
+			}
+
+			string[] labels = trimmed.Split('.');
+			foreach (string label in labels)
+			{
+				if (label.Length == 0 || label.Length > 63)
+				{
+					return null;
+				}
+
+				if (!IsAsciiAlphaNumeric(label[0]) || !IsAsciiAlphaNumeric(label[label.Length - 1]))
+				{
+					return null;
+				}
+
+				foreach (char c in label)
+				{
+					if (!IsAsciiAlphaNumeric(c) && c != '-')
+					{
+						return null;
+					}
+				}
+			}
+
+			return trimmed;
+		}
+
+		private static bool IsAsciiAlphaNumeric(char c)
+		{
+			return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 		}
 
 		private static bool TryReadStringList(JsonElement section, string propertyName, out string[] items)

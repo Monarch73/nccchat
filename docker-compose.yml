@@ -22,6 +22,9 @@ services:
       CHAT_SSH_IDLE_TIMEOUT: "${CHAT_SSH_IDLE_TIMEOUT:-1800}"
       CHAT_IRC_IDLE_TIMEOUT: "${CHAT_IRC_IDLE_TIMEOUT:-0}"
       CHAT_WEB_IDLE_TIMEOUT: "${CHAT_WEB_IDLE_TIMEOUT:-1800}"
+      CHAT_WEB_DOMAIN: "${CHAT_WEB_DOMAIN:-}"
+      CHAT_WEB_HOSTNAME: "${CHAT_WEB_HOSTNAME:-}"
+      CHAT_WEB_FQDN: "${CHAT_WEB_FQDN:-}"
       CHAT_WEB_TRUSTED_PROXIES: "${CHAT_WEB_TRUSTED_PROXIES:-}"
     volumes:
       # Persistent Docker-managed volume for chat.db, SSH host keys, and IRC TLS certs (default).
