@@ -53,6 +53,7 @@ services:
       CHAT_ACME_EMAIL: "${CHAT_ACME_EMAIL:-}"
       CHAT_ACME_CA: "${CHAT_ACME_CA:-}"
       CHAT_HTTPS_LOCAL_TLS: "${CHAT_HTTPS_LOCAL_TLS:-false}"
+      CHAT_HTTPS_BIND: "${CHAT_HTTPS_BIND:-}"
       CHAT_UPSTREAM: "nccchat:8080"
       XDG_DATA_HOME: "/data"
       XDG_CONFIG_HOME: "/data/caddy-config"

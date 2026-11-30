@@ -128,12 +128,51 @@ SSH, IRC, and Web transport defaults live in [appsettings.json](appsettings.json
 | `CHAT_ACME_EMAIL` | *(empty)* | *(HTTPS Compose / Caddy)* Optional contact email for Let's Encrypt certificate expiry notices |
 | `CHAT_ACME_CA` | *(Let's Encrypt production)* | *(HTTPS Compose / Caddy)* Optional ACME directory URL (e.g. Let's Encrypt staging URL for dry-run testing) |
 | `CHAT_HTTPS_LOCAL_TLS` | `false` | *(HTTPS Compose / Caddy)* Set `true` for offline/local HTTPS testing with Caddy's internal CA (e.g. `CHAT_WEB_FQDN=localhost`) |
+| `CHAT_HTTPS_BIND` | *(empty — all interfaces)* | *(HTTPS Compose / Caddy)* Optional IP address(es) for Caddy to bind exclusively (useful in `network_mode: host` on multi-IP hosts) |
 
 ---
 
 ## Running with Docker
 
 Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.6.1`).
+
+### Quickstart (Docker Compose)
+
+#### 1. Local / Plain HTTP (`http://localhost:8080`)
+```bash
+git clone <your-repo-url> nccchat && cd nccchat
+docker compose up -d
+```
+- Exposes Telnet (`9000`), SSH (`2222`), IRC (`6667`), IRC-TLS (`6697`), and Web (`8080`).
+- Persists `chat.db`, SSH host keys, and IRC TLS certificates in the `nccchat_data` Docker volume.
+
+#### 2. Public HTTPS with Let's Encrypt (`https://<hostname>.<domain>`)
+1. Point your DNS `A` (IPv4) and/or `AAAA` (IPv6) record to your host and allow inbound TCP `80`, TCP `443`, and UDP `443`.
+2. Create `.env` from [.env.https.example](.env.https.example):
+   ```bash
+   cp .env.https.example .env
+   ```
+   Edit `.env` with your domain and hostname (leave `CHAT_WEB_HOSTNAME` empty or `@` for the apex domain):
+   ```env
+   CHAT_WEB_DOMAIN=example.com
+   CHAT_WEB_HOSTNAME=chat
+   CHAT_ACME_EMAIL=admin@example.com
+   ```
+3. Start `nccchat` + the lightweight `caddy:2-alpine` HTTPS frontend:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+   ```
+4. Check status and logs:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.https.yml ps
+   docker compose -f docker-compose.yml -f docker-compose.https.yml logs -f
+   ```
+   To update to a newer image later or stop cleanly:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.https.yml pull
+   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+   docker compose -f docker-compose.yml -f docker-compose.https.yml down
+   ```
 
 ### Docker Compose (Recommended)
 
