@@ -17,6 +17,7 @@ namespace chat
 
 			SshSettings sshSettings = AppConfig.LoadSshSettings();
 			IrcSettings ircSettings = AppConfig.LoadIrcSettings(args.Length > 2 ? args[2] : null);
+			WebSettings webSettings = AppConfig.LoadWebSettings(args.Length > 3 ? args[3] : null);
 
 			Console.WriteLine("Telnet port used: " + port);
 			Console.WriteLine("SSH port used: " + (sshPort > 0 ? sshPort.ToString() : "disabled"));
@@ -32,6 +33,12 @@ namespace chat
 				Console.WriteLine("IRC server name: " + ircSettings.ServerName);
 				Console.WriteLine("IRC ping interval: " + (ircSettings.PingInterval > TimeSpan.Zero ? ((int)ircSettings.PingInterval.TotalSeconds) + "s" : "disabled"));
 				Console.WriteLine("IRC idle timeout: " + (ircSettings.IdleTimeout > TimeSpan.Zero ? ((int)ircSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
+			}
+			Console.WriteLine("Web port used: " + (webSettings.IsEnabled ? webSettings.Port.ToString() : "disabled"));
+			if (webSettings.IsEnabled)
+			{
+				Console.WriteLine("Web idle timeout: " + (webSettings.IdleTimeout > TimeSpan.Zero ? ((int)webSettings.IdleTimeout.TotalSeconds) + "s" : "disabled"));
+				Console.WriteLine("Web keepalive interval: " + (webSettings.PingInterval > TimeSpan.Zero ? ((int)webSettings.PingInterval.TotalSeconds) + "s" : "disabled"));
 			}
 
 			byte[] rejectMessage = Encoding.ASCII.GetBytes("You are not allowed to connect multiple times, sorry.\r\n");
@@ -58,6 +65,20 @@ namespace chat
 				ircServer.Start();
 			}
 
+			WebChatServer webServer = null;
+			if (webSettings.IsEnabled)
+			{
+				WebTransportPortsDto transportPorts = new WebTransportPortsDto
+				{
+					TelnetPort = port,
+					SshPort = sshPort,
+					IrcPort = ircSettings.Port,
+					IrcTlsPort = ircSettings.TlsPort
+				};
+				webServer = new WebChatServer(sv, webSettings, ircSettings.ServerName, transportPorts);
+				webServer.Start();
+			}
+
 			int running = 1;
 			void RequestShutdown()
 			{
@@ -67,6 +88,7 @@ namespace chat
 					try { tcpServer.Stop(); } catch { }
 					try { sshServer?.Stop(); } catch { }
 					try { ircServer?.Stop(); } catch { }
+					try { webServer?.Stop(); } catch { }
 				}
 			}
 
@@ -151,6 +173,7 @@ namespace chat
 			}
 			finally
 			{
+				webServer?.Dispose();
 				ircServer?.Dispose();
 				sshServer?.Dispose();
 				sv.Stop();

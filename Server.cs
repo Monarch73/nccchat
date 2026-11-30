@@ -879,6 +879,23 @@ namespace chat
 			}
 		}
 
+		public static void BroadcastUserRoleChanged(IChatClient user)
+		{
+			if (user == null)
+			{
+				return;
+			}
+
+			List<IChatClient> snapshot = GetClientSnapshot();
+			foreach (IChatClient client in snapshot)
+			{
+				if (client.IsActive)
+				{
+					client.OnUserRoleChanged(user);
+				}
+			}
+		}
+
 		public static void BroadcastUserRenamed(IChatClient renamedUser, string oldUsername, string newUsername)
 		{
 			List<IChatClient> snapshot = GetClientSnapshot();

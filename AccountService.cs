@@ -57,6 +57,10 @@ namespace chat
 			{
 				Server.BroadcastUserPromotedToAdmin(client);
 			}
+			else
+			{
+				Server.BroadcastUserRoleChanged(client);
+			}
 
 			return true;
 		}
@@ -124,6 +128,7 @@ namespace chat
 				client.Role = UserRole.User;
 				grantedAdmin = false;
 				onSuccessBeforeBroadcast?.Invoke(false);
+				Server.BroadcastUserRoleChanged(client);
 			}
 
 			return true;

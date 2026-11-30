@@ -97,12 +97,20 @@ SSH and IRC transport defaults live in [appsettings.json](appsettings.json) (env
 | `CHAT_IRC_FLOOD_BURST` | `15` | Per-client IRC flood token bucket burst size (also supports `Irc__FloodBurst`) |
 | `CHAT_IRC_FLOOD_RATE` | `3` | Per-client IRC flood refill rate in lines/sec (`0` / `off` = disabled; also supports `Irc__FloodLinesPerSecond`) |
 | `CHAT_IRC_MAX_PENDING` | `32` | Maximum concurrent unregistered IRC handshakes (also supports `Irc__MaxPendingConnections`) |
+| `CHAT_WEB_PORT` | `8080` | Built-in HTTP + WebSocket web frontend port (overridden by 4th CLI argument; set to `0` or `off` to disable; also supports `Web__Port`) |
+| `CHAT_WEB_PING_INTERVAL` | `30` | WebSocket keepalive interval in seconds (`min 5`, or `0`/`off` to disable; also supports `Web__PingIntervalSeconds`) |
+| `CHAT_WEB_IDLE_TIMEOUT` | `1800` | Web inactivity timeout in seconds (`0` / `off` = disabled; also supports `Web__IdleTimeoutSeconds`) |
+| `CHAT_WEB_TRUSTED_PROXIES` | *(empty — disabled)* | Comma-separated proxy IPs/CIDRs (e.g. `172.17.0.1,127.0.0.1,::1`) allowed to forward `X-Forwarded-For` / `X-Forwarded-Proto` from a reverse proxy such as `nginx` |
+| `CHAT_WEB_ALLOWED_ORIGINS` | *(same-origin)* | Optional comma-separated list of allowed WebSocket `Origin` hosts/URLs (defaults to matching the request `Host`) |
+| `CHAT_WEB_FLOOD_BURST` | `15` | Per-client WebSocket flood token bucket burst size (also supports `Web__FloodBurst`) |
+| `CHAT_WEB_FLOOD_RATE` | `3` | Per-client WebSocket flood refill rate in messages/sec (`0` / `off` = disabled; also supports `Web__FloodLinesPerSecond`) |
+| `CHAT_WEB_MAX_PENDING` | `32` | Maximum concurrent unauthenticated WebSocket handshakes (also supports `Web__MaxPendingConnections`) |
 
 ---
 
 ## Running with Docker
 
-Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.5.0`).
+Prebuilt images are available on Docker Hub at [`monarch75/nccchat`](https://hub.docker.com/r/monarch75/nccchat) (`latest` and `1.6.0`).
 
 ### Docker Compose (Recommended)
 
@@ -133,9 +141,9 @@ docker compose down
 ### Standalone Docker CLI
 
 ```bash
-# Run directly from Docker Hub with persistent named volume (Telnet: 9000, SSH: 2222, IRC: 6667, IRC TLS: 6697)
+# Run directly from Docker Hub with persistent named volume (Telnet: 9000, SSH: 2222, IRC: 6667, IRC TLS: 6697, Web: 8080)
 docker run -d --name nccchat --restart always \
-  -p 9000:9000 -p 2222:2222 -p 6667:6667 -p 6697:6697 \
+  -p 9000:9000 -p 2222:2222 -p 6667:6667 -p 6697:6697 -p 8080:8080 \
   -v nccchat_data:/data \
   monarch75/nccchat:latest
 
@@ -149,6 +157,11 @@ docker build -t monarch75/nccchat:latest .
 ---
 
 ## Connecting to the Chat
+
+**Via Web Browser** (Desktop & Mobile, Dark/Light mode):
+```text
+http://localhost:8080  (or https://your-domain via nginx reverse proxy)
+```
 
 **Via Telnet** (e.g., `telnet`, PuTTY in Telnet mode, SyncTERM, or NetTerm):
 ```bash

@@ -56,6 +56,7 @@ namespace chat
 		void OnChannelPasswordChanged(IChatClient operatorUser, int channelNumber, string channelName, bool isProtected);
 		void OnChannelInvite(IChatClient inviter, int channelNumber, string channelName, string channelPassword);
 		void OnUserPromotedToAdmin(IChatClient promotedUser);
+		void OnUserRoleChanged(IChatClient user) { }
 		void OnUserRenamed(IChatClient renamedUser, string oldUsername, string newUsername);
 		void OnSystemNotice(string message);
 	}

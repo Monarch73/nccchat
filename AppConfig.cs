@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text.Json;
@@ -41,6 +42,27 @@ namespace chat
 		public int FloodLinesPerSecond { get; init; } = DefaultFloodLinesPerSecond;
 		public int MaxPendingConnections { get; init; } = DefaultMaxPendingConnections;
 		public bool IsEnabled => Port > 0 || TlsPort > 0;
+	}
+
+	public sealed class WebSettings
+	{
+		public const int DefaultPort = 8080;
+		public const int DefaultPingIntervalSeconds = 30;
+		public const int MinPingIntervalSeconds = 5;
+		public const int DefaultIdleTimeoutSeconds = 1800;
+		public const int DefaultMaxPendingConnections = 32;
+		public const int DefaultFloodBurst = 15;
+		public const int DefaultFloodLinesPerSecond = 3;
+
+		public int Port { get; init; } = DefaultPort;
+		public TimeSpan PingInterval { get; init; } = TimeSpan.FromSeconds(DefaultPingIntervalSeconds);
+		public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(DefaultIdleTimeoutSeconds);
+		public int MaxPendingConnections { get; init; } = DefaultMaxPendingConnections;
+		public int FloodBurst { get; init; } = DefaultFloodBurst;
+		public int FloodLinesPerSecond { get; init; } = DefaultFloodLinesPerSecond;
+		public string[] TrustedProxies { get; init; } = Array.Empty<string>();
+		public string[] AllowedOrigins { get; init; } = Array.Empty<string>();
+		public bool IsEnabled => Port > 0;
 	}
 
 	public static class AppConfig
@@ -182,6 +204,94 @@ namespace chat
 				FloodBurst = floodBurst,
 				FloodLinesPerSecond = floodLinesPerSecond,
 				MaxPendingConnections = maxPendingConnections
+			};
+		}
+
+		public static WebSettings LoadWebSettings(string cliPortArg = null)
+		{
+			int port = WebSettings.DefaultPort;
+			int pingIntervalSeconds = WebSettings.DefaultPingIntervalSeconds;
+			int idleTimeoutSeconds = WebSettings.DefaultIdleTimeoutSeconds;
+			int maxPendingConnections = WebSettings.DefaultMaxPendingConnections;
+			int floodBurst = WebSettings.DefaultFloodBurst;
+			int floodLinesPerSecond = WebSettings.DefaultFloodLinesPerSecond;
+			string[] trustedProxies = Array.Empty<string>();
+			string[] allowedOrigins = Array.Empty<string>();
+
+			string settingsPath = ResolveAppSettingsPath();
+			if (settingsPath != null)
+			{
+				TryLoadWebFromJson(
+					settingsPath,
+					ref port,
+					ref pingIntervalSeconds,
+					ref idleTimeoutSeconds,
+					ref maxPendingConnections,
+					ref floodBurst,
+					ref floodLinesPerSecond,
+					ref trustedProxies,
+					ref allowedOrigins);
+			}
+
+			port = ResolvePortOverride(cliPortArg, "CHAT_WEB_PORT", "Web__Port", port, allowZeroToDisable: true);
+
+			pingIntervalSeconds = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_WEB_PING_INTERVAL",
+				fallbackEnvVar: "Web__PingIntervalSeconds",
+				currentValue: pingIntervalSeconds,
+				minPositiveValue: WebSettings.MinPingIntervalSeconds,
+				allowZeroToDisable: true);
+
+			idleTimeoutSeconds = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_WEB_IDLE_TIMEOUT",
+				fallbackEnvVar: "Web__IdleTimeoutSeconds",
+				currentValue: idleTimeoutSeconds,
+				minPositiveValue: 1,
+				allowZeroToDisable: true);
+
+			maxPendingConnections = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_WEB_MAX_PENDING",
+				fallbackEnvVar: "Web__MaxPendingConnections",
+				currentValue: maxPendingConnections,
+				minPositiveValue: 1,
+				allowZeroToDisable: false);
+
+			floodBurst = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_WEB_FLOOD_BURST",
+				fallbackEnvVar: "Web__FloodBurst",
+				currentValue: floodBurst,
+				minPositiveValue: 1,
+				allowZeroToDisable: false);
+
+			floodLinesPerSecond = ResolveSecondsEnvOverride(
+				primaryEnvVar: "CHAT_WEB_FLOOD_RATE",
+				fallbackEnvVar: "Web__FloodLinesPerSecond",
+				currentValue: floodLinesPerSecond,
+				minPositiveValue: 1,
+				allowZeroToDisable: true);
+
+			string envTrustedProxies = ResolveStringEnvOverride("CHAT_WEB_TRUSTED_PROXIES", "Web__TrustedProxies", null);
+			if (envTrustedProxies != null)
+			{
+				trustedProxies = ParseList(envTrustedProxies);
+			}
+
+			string envAllowedOrigins = ResolveStringEnvOverride("CHAT_WEB_ALLOWED_ORIGINS", "Web__AllowedOrigins", null);
+			if (envAllowedOrigins != null)
+			{
+				allowedOrigins = ParseList(envAllowedOrigins);
+			}
+
+			return new WebSettings
+			{
+				Port = port,
+				PingInterval = pingIntervalSeconds > 0 ? TimeSpan.FromSeconds(pingIntervalSeconds) : TimeSpan.Zero,
+				IdleTimeout = idleTimeoutSeconds > 0 ? TimeSpan.FromSeconds(idleTimeoutSeconds) : TimeSpan.Zero,
+				MaxPendingConnections = maxPendingConnections,
+				FloodBurst = floodBurst,
+				FloodLinesPerSecond = floodLinesPerSecond,
+				TrustedProxies = trustedProxies,
+				AllowedOrigins = allowedOrigins
 			};
 		}
 
@@ -346,6 +456,130 @@ namespace chat
 			{
 				Console.WriteLine("Warning: failed to read {0}: {1}", path, ex.Message);
 			}
+		}
+
+		private static void TryLoadWebFromJson(
+			string path,
+			ref int port,
+			ref int pingIntervalSeconds,
+			ref int idleTimeoutSeconds,
+			ref int maxPendingConnections,
+			ref int floodBurst,
+			ref int floodLinesPerSecond,
+			ref string[] trustedProxies,
+			ref string[] allowedOrigins)
+		{
+			try
+			{
+				using JsonDocument doc = ParseJsonFile(path);
+				if (doc == null)
+				{
+					return;
+				}
+
+				if (TryGetPropertyIgnoreCase(doc.RootElement, "Web", out JsonElement webSection) &&
+				    webSection.ValueKind == JsonValueKind.Object)
+				{
+					if (TryReadPort(webSection, "Web", "Port", allowZeroToDisable: true, out int parsedPort))
+					{
+						port = parsedPort;
+					}
+
+					if (TryReadSeconds(webSection, "Web", "PingIntervalSeconds", minPositiveValue: WebSettings.MinPingIntervalSeconds, allowZeroToDisable: true, out int parsedPing))
+					{
+						pingIntervalSeconds = parsedPing;
+					}
+
+					if (TryReadSeconds(webSection, "Web", "IdleTimeoutSeconds", minPositiveValue: 1, allowZeroToDisable: true, out int parsedIdle))
+					{
+						idleTimeoutSeconds = parsedIdle;
+					}
+
+					if (TryReadSeconds(webSection, "Web", "MaxPendingConnections", minPositiveValue: 1, allowZeroToDisable: false, out int parsedMaxPending))
+					{
+						maxPendingConnections = parsedMaxPending;
+					}
+
+					if (TryReadSeconds(webSection, "Web", "FloodBurst", minPositiveValue: 1, allowZeroToDisable: false, out int parsedBurst))
+					{
+						floodBurst = parsedBurst;
+					}
+
+					if (TryReadSeconds(webSection, "Web", "FloodLinesPerSecond", minPositiveValue: 1, allowZeroToDisable: true, out int parsedRate))
+					{
+						floodLinesPerSecond = parsedRate;
+					}
+
+					if (TryReadStringList(webSection, "TrustedProxies", out string[] parsedProxies))
+					{
+						trustedProxies = parsedProxies;
+					}
+
+					if (TryReadStringList(webSection, "AllowedOrigins", out string[] parsedOrigins))
+					{
+						allowedOrigins = parsedOrigins;
+					}
+				}
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine("Warning: failed to read {0}: {1}", path, ex.Message);
+			}
+		}
+
+		private static bool TryReadStringList(JsonElement section, string propertyName, out string[] items)
+		{
+			items = Array.Empty<string>();
+			if (!TryGetPropertyIgnoreCase(section, propertyName, out JsonElement element))
+			{
+				return false;
+			}
+
+			if (element.ValueKind == JsonValueKind.String)
+			{
+				items = ParseList(element.GetString());
+				return true;
+			}
+
+			if (element.ValueKind == JsonValueKind.Array)
+			{
+				List<string> list = new List<string>();
+				foreach (JsonElement child in element.EnumerateArray())
+				{
+					if (child.ValueKind == JsonValueKind.String)
+					{
+						string trimmed = child.GetString()?.Trim();
+						if (!string.IsNullOrEmpty(trimmed))
+						{
+							list.Add(trimmed);
+						}
+					}
+				}
+				items = list.ToArray();
+				return true;
+			}
+
+			return false;
+		}
+
+		private static string[] ParseList(string raw)
+		{
+			if (string.IsNullOrWhiteSpace(raw))
+			{
+				return Array.Empty<string>();
+			}
+
+			string[] parts = raw.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+			List<string> list = new List<string>(parts.Length);
+			foreach (string part in parts)
+			{
+				string trimmed = part.Trim();
+				if (!string.IsNullOrEmpty(trimmed))
+				{
+					list.Add(trimmed);
+				}
+			}
+			return list.ToArray();
 		}
 
 		private static string ResolveStringEnvOverride(string primaryEnvVar, string fallbackEnvVar, string currentValue)

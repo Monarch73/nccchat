@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en-US" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>nccchat — Retro Multiuser Chat</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Passive Landing / Sign-In View (no WebSocket opened until user clicks Enter Chat) -->
+  <main id="login-view" class="login-view">
+    <div class="login-topbar">
+      <span id="server-status-pill" class="status-pill" aria-live="polite">Checking server status...</span>
+      <button type="button" class="btn btn-ghost theme-toggle-btn" data-theme-toggle aria-label="Toggle color theme">
+        Light Mode
+      </button>
+    </div>
+
+    <section class="login-card" aria-labelledby="login-heading">
+      <pre class="ascii-banner" aria-label="Conversation - utility CHAT">          Conversation - utility
+            ******************
+            * C * H * A * T *
+            ******************</pre>
+      <h1 id="login-heading" class="login-title">nccchat</h1>
+      <p class="login-subtitle">Neusser Computer Club Retro Multiuser Chat — live across Web, Telnet, SSH, and IRC.</p>
+
+      <div class="auth-tabs" role="tablist" aria-label="Connection mode">
+        <button type="button" class="auth-tab active" role="tab" aria-selected="true" data-auth-mode="guest">Guest</button>
+        <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-mode="login">Log In</button>
+        <button type="button" class="auth-tab" role="tab" aria-selected="false" data-auth-mode="register">Register</button>
+      </div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <div class="field">
+          <label for="nick-input">Nickname</label>
+          <input id="nick-input" name="nick" type="text" minlength="3" maxlength="20" required
+                 autocomplete="username" placeholder="Enter a nickname (3–20 characters)" spellcheck="false">
+        </div>
+
+        <div id="password-field" class="field" hidden>
+          <label for="password-input">Password</label>
+          <input id="password-input" name="password" type="password" minlength="3" maxlength="128"
+                 autocomplete="current-password" placeholder="At least 3 characters">
+          <p id="http-warning" class="field-hint field-warning" hidden>
+            You are connected over unencrypted HTTP. Avoid reusing sensitive passwords.
+          </p>
+        </div>
+
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+
+        <button id="connect-btn" type="submit" class="btn btn-primary btn-full">Enter Chat as Guest</button>
+      </form>
+
+      <details id="transports-details" class="transports-card">
+        <summary>Also connect via Telnet, SSH, or IRC</summary>
+        <dl id="transports-list" class="transports-list"></dl>
+      </details>
+    </section>
+  </main>
+
+  <!-- Active Three-Pane Chat View -->
+  <div id="chat-view" class="chat-view" hidden>
+    <header class="chat-header">
+      <div class="chat-header-left">
+        <button type="button" id="channels-drawer-btn" class="btn btn-ghost mobile-only" aria-expanded="false" aria-controls="channel-sidebar">
+          Channels
+        </button>
+        <span id="channel-title" class="channel-title">#Lobby</span>
+        <span id="channel-lock-badge" class="badge badge-op" hidden>Locked</span>
+        <button type="button" id="op-settings-btn" class="btn btn-ghost btn-sm" hidden title="Manage channel password">
+          Channel OP
+        </button>
+        <button type="button" id="leave-channel-btn" class="btn btn-ghost btn-sm" hidden title="Return to #Lobby">
+          Leave
+        </button>
+        <span id="self-badge" class="self-badge"></span>
+      </div>
+
+      <div class="chat-header-actions">
+        <button type="button" id="settings-btn" class="btn btn-ghost" title="Account &amp; chat settings">
+          Settings
+        </button>
+        <button type="button" class="btn btn-ghost theme-toggle-btn" data-theme-toggle aria-label="Toggle color theme">
+          Light Mode
+        </button>
+        <button type="button" id="users-drawer-btn" class="btn btn-ghost mobile-only" aria-expanded="false" aria-controls="user-sidebar">
+          Users (<span id="mobile-user-count">0</span>)
+        </button>
+        <button type="button" id="disconnect-btn" class="btn btn-danger-ghost">Disconnect</button>
+      </div>
+    </header>
+
+    <div id="connection-banner" class="connection-banner" role="status" hidden>
+      <span id="connection-banner-text">Disconnected from server.</span>
+      <button type="button" id="reconnect-btn" class="btn btn-primary btn-sm">Back to Sign In</button>
+    </div>
+
+    <div id="invite-banner" class="invite-banner" role="status" hidden>
+      <span id="invite-banner-text"></span>
+      <div class="invite-banner-actions">
+        <button type="button" id="invite-join-btn" class="btn btn-primary btn-sm">Join Channel</button>
+        <button type="button" id="invite-dismiss-btn" class="btn btn-ghost btn-sm">Dismiss</button>
+      </div>
+    </div>
+
+    <div class="chat-body">
+      <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+      <!-- Left Sidebar: Channels -->
+      <aside id="channel-sidebar" class="sidebar channel-sidebar" aria-label="Active channels">
+        <div class="sidebar-header">
+          <h2>Channels (<span id="sidebar-channel-count">1</span>)</h2>
+          <div class="sidebar-header-actions">
+            <button type="button" id="create-channel-btn" class="btn btn-primary btn-sm" title="Create a new channel">+ New</button>
+            <button type="button" id="close-channels-btn" class="btn btn-ghost btn-sm mobile-only" aria-label="Close channels">Close</button>
+          </div>
+        </div>
+        <p id="channel-guest-hint" class="sidebar-hint" hidden>Log in or register in Settings to create or join custom channels.</p>
+        <ul id="channel-list" class="channel-list"></ul>
+        <div class="sidebar-footer">
+          <button type="button" id="sidebar-settings-btn" class="btn btn-ghost btn-full btn-sm">Account &amp; Preferences</button>
+        </div>
+      </aside>
+
+      <!-- Center Pane: Timeline -->
+      <section class="timeline-pane" aria-label="Chat messages">
+        <div id="timeline" class="timeline" role="log" aria-live="polite" aria-relevant="additions"></div>
+        <button type="button" id="scroll-bottom-btn" class="scroll-bottom-btn" hidden>New messages ↓</button>
+      </section>
+
+      <!-- Right Sidebar: Online Users -->
+      <aside id="user-sidebar" class="sidebar user-sidebar" aria-label="Online users">
+        <div class="sidebar-header">
+          <h2>Online Users (<span id="sidebar-user-count">0</span>)</h2>
+          <button type="button" id="close-users-btn" class="btn btn-ghost btn-sm mobile-only" aria-label="Close user list">Close</button>
+        </div>
+        <p class="sidebar-hint">Click a user for whisper, OP, or admin actions.</p>
+        <div id="user-list-container" class="user-list-container"></div>
+      </aside>
+    </div>
+
+    <form id="composer" class="composer" autocomplete="off">
+      <input id="message-input" type="text" maxlength="255"
+             placeholder="Message #Lobby — Tab completes slots/nicks, Up/Down for history, .h for help"
+             aria-label="Chat message">
+      <button id="send-btn" type="submit" class="btn btn-primary">Send</button>
+    </form>
+  </div>
+
+  <!-- Modal: Create Channel -->
+  <dialog id="create-channel-modal" class="modal" aria-labelledby="create-channel-heading">
+    <form id="create-channel-form" class="modal-card" novalidate>
+      <div class="modal-header">
+        <h3 id="create-channel-heading">Create Channel</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+      <div class="field">
+        <label for="new-channel-name">Channel Name</label>
+        <input id="new-channel-name" type="text" minlength="3" maxlength="30" required placeholder="e.g., RetroTech (3–30 characters)">
+      </div>
+      <p id="create-channel-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary">Create &amp; Join</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Join Password-Protected Channel -->
+  <dialog id="join-password-modal" class="modal" aria-labelledby="join-password-heading">
+    <form id="join-password-form" class="modal-card" novalidate>
+      <div class="modal-header">
+        <h3 id="join-password-heading">Channel Password Required</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+      <p id="join-password-prompt" class="modal-desc"></p>
+      <div class="field">
+        <label for="join-channel-password">Password</label>
+        <input id="join-channel-password" type="password" maxlength="30" required autocomplete="off" placeholder="Enter channel password">
+      </div>
+      <p id="join-password-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close-modal>Cancel</button>
+        <button type="submit" class="btn btn-primary">Join Channel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Channel OP Settings -->
+  <dialog id="op-settings-modal" class="modal" aria-labelledby="op-settings-heading">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="op-settings-heading">Channel Operator Settings</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+      <p id="op-settings-channel" class="modal-desc"></p>
+      <form id="op-password-form" class="modal-section" novalidate>
+        <div class="field">
+          <label for="op-new-password">Set or Change Channel Password</label>
+          <input id="op-new-password" type="password" maxlength="30" autocomplete="new-password" placeholder="Enter new password (max 30 characters)">
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="op-remove-password-btn" class="btn btn-danger-ghost">Remove Password</button>
+          <button type="submit" class="btn btn-primary">Save Password</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Modal: Account & Preferences -->
+  <dialog id="settings-modal" class="modal" aria-labelledby="settings-heading">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3 id="settings-heading">Account &amp; Preferences</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+
+      <section class="modal-section">
+        <h4>Current Session</h4>
+        <p id="settings-session-summary" class="modal-desc"></p>
+
+        <div id="settings-guest-controls">
+          <form id="settings-nick-form" class="inline-form" novalidate>
+            <div class="field flex-1">
+              <label for="settings-nick-input">Change Guest Nickname</label>
+              <input id="settings-nick-input" type="text" minlength="3" maxlength="20" placeholder="New nickname (3–20 characters)">
+            </div>
+            <button type="submit" class="btn btn-ghost">Rename</button>
+          </form>
+
+          <form id="settings-account-form" class="modal-subsection" novalidate>
+            <div class="field">
+              <label for="settings-account-password">Log In or Register Current Nickname</label>
+              <input id="settings-account-password" type="password" minlength="3" maxlength="128" autocomplete="current-password" placeholder="Password (at least 3 characters)">
+            </div>
+            <div class="modal-actions-left">
+              <button type="button" id="settings-login-btn" class="btn btn-primary btn-sm">Log In (.li)</button>
+              <button type="button" id="settings-register-btn" class="btn btn-ghost btn-sm">Register (.re)</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="settings-admin-controls" hidden>
+          <form id="settings-grant-admin-form" class="inline-form" novalidate>
+            <div class="field flex-1">
+              <label for="settings-admin-username">Grant Admin Privileges (.ad)</label>
+              <input id="settings-admin-username" type="text" minlength="3" maxlength="20" placeholder="Registered username">
+            </div>
+            <button type="submit" class="btn btn-ghost">Grant Admin</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="modal-section">
+        <h4>Speech &amp; Whisper Verbs</h4>
+        <form id="settings-verbs-form" class="verbs-grid" novalidate>
+          <div class="field">
+            <label for="settings-say-verb">Normal Speech Verb (.ns)</label>
+            <input id="settings-say-verb" type="text" maxlength="20" placeholder="says">
+          </div>
+          <div class="field">
+            <label for="settings-whisper-verb">Whisper Verb (.nw)</label>
+            <input id="settings-whisper-verb" type="text" maxlength="20" placeholder="whispers">
+          </div>
+          <div class="verbs-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Save Verbs</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="modal-section">
+        <h4>Display &amp; Notifications</h4>
+        <label class="checkbox-row">
+          <input id="settings-timestamps-toggle" type="checkbox">
+          <span>Show message timestamps (<code>.t</code>)</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="settings-sound-toggle" type="checkbox">
+          <span>Play a subtle sound alert on incoming whispers and nickname mentions</span>
+        </label>
+      </section>
+
+      <p id="settings-feedback" class="form-error" role="alert" hidden></p>
+    </div>
+  </dialog>
+
+  <!-- Modal: User Actions -->
+  <dialog id="user-action-modal" class="modal" aria-labelledby="user-action-heading">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="user-action-heading">User Actions</h3>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal>Close</button>
+      </div>
+      <p id="user-action-meta" class="modal-desc"></p>
+      <div id="user-action-buttons" class="action-stack"></div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
